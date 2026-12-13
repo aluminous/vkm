@@ -3,7 +3,9 @@
 //! * interface 0 — boot keyboard,
 //! * interface 1 — mouse + consumer control,
 //! * interface 2 — HID++ long messages,
-//! * interfaces 3/4 — CDC-ACM serial port carrying the console.
+//! * interfaces 3/4 — CDC-ACM serial port carrying the console, only when
+//!   the console is switched on (`console usb on`, or the button held
+//!   while plugging in).
 //!
 //! The descriptors are fixed, so the host sees the same device no matter
 //! which keyboards and mice are connected upstream, or where input is
@@ -39,6 +41,9 @@ pub type UsbDriver = Driver<'static, &'static SoftwareVbusDetect>;
 /// these if you have your own.
 const VID: u16 = 0x1209;
 const PID: u16 = 0x0001;
+/// The same device without the serial console. A different ID, so that a
+/// host does not apply what it remembers of one layout to the other.
+const PID_HID_ONLY: u16 = 0x0002;
 
 struct DeviceHandler;
 
@@ -108,8 +113,16 @@ fn hidpp_from_usb(data: &[u8]) {
     shared::hidpp_from_host(Origin::Host(0), msg);
 }
 
-pub fn start(spawner: Spawner, driver: UsbDriver, serial: &'static str) {
-    let mut config = Config::new(VID, PID);
+pub fn start(spawner: Spawner, driver: UsbDriver, serial: &'static str, console: bool) {
+    let mut config = Config::new(VID, if console { PID } else { PID_HID_ONLY });
+    if !console {
+        // Three plain HID interfaces: no interface associations needed,
+        // and the class is given per interface.
+        config.device_class = 0;
+        config.device_sub_class = 0;
+        config.device_protocol = 0;
+        config.composite_with_iads = false;
+    }
     config.manufacturer = Some("vkm");
     config.product = Some("vkm keyboard/mouse switch");
     config.serial_number = Some(serial);
@@ -177,14 +190,16 @@ pub fn start(spawner: Spawner, driver: UsbDriver, serial: &'static str) {
             interface_name: None,
         },
     );
-    let serial = CdcAcmClass::new(&mut builder, SERIAL_STATE.init(CdcState::new()), CdcConfig::new());
+    let serial = console.then(|| CdcAcmClass::new(&mut builder, SERIAL_STATE.init(CdcState::new()), CdcConfig::new()));
 
     let (keyboard_reader, keyboard_writer) = keyboard.split();
     spawner.spawn(defmt::unwrap!(device_task(builder.build())));
     spawner.spawn(defmt::unwrap!(report_task(keyboard_writer, pointer)));
     spawner.spawn(defmt::unwrap!(keyboard_led_task(keyboard_reader)));
     spawner.spawn(defmt::unwrap!(hidpp_task(hidpp)));
-    spawner.spawn(defmt::unwrap!(serial_task(serial)));
+    if let Some(serial) = serial {
+        spawner.spawn(defmt::unwrap!(serial_task(serial)));
+    }
 }
 
 #[embassy_executor::task]

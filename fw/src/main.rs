@@ -135,7 +135,7 @@ async fn main(spawner: Spawner) {
     let vbus: &'static SoftwareVbusDetect = VBUS.init(SoftwareVbusDetect::new(true, true));
 
     if report_only {
-        usb::start(spawner, nrf_usb::Driver::new(p.USBD, Irqs, vbus), "CRASH");
+        usb::start(spawner, nrf_usb::Driver::new(p.USBD, Irqs, vbus), "CRASH", true);
         spawner.spawn(defmt::unwrap!(ui::task(
             Input::new(p.P1_06, Pull::Up),
             ui::Leds {
@@ -191,17 +191,31 @@ async fn main(spawner: Spawner) {
     let serial = SERIAL.init(heapless::String::new());
     let _ = write!(serial, "{:08X}{:08X}", ficr.deviceid(1).read(), ficr.deviceid(0).read());
 
+    // The serial console is a debug interface: it is part of the USB
+    // device only if the stored setting says so, or for this power cycle
+    // if the button is held while the dongle is plugged in. (Bring-up
+    // builds always have it: it is how they report.)
+    let button = Input::new(p.P1_06, Pull::Up);
+    embassy_time::Timer::after_millis(5).await;
+    let held = button.is_low();
+    let mut store = store::Store::new(mpsl::Flash::take(mpsl, p.NVMC));
+    let stored = store.usb_console().await;
+    shared::USB_CONSOLE_STORED.store(stored, core::sync::atomic::Ordering::Relaxed);
+    let console = stored || held || cfg!(feature = "bringup");
+    shared::USB_CONSOLE.store(console, core::sync::atomic::Ordering::Relaxed);
+
     usb::start(
         spawner,
         nrf_usb::Driver::new(p.USBD, Irqs, vbus),
         serial.as_str(),
+        console,
     );
     stage(4);
 
     // nRF52840 Dongle: SW1 on P1.06; LD1 green on P0.06; LD2 red P0.08,
     // green P1.09, blue P0.12. All active low.
     spawner.spawn(defmt::unwrap!(ui::task(
-        Input::new(p.P1_06, Pull::Up),
+        button,
         ui::Leds {
             usb: Output::new(p.P0_06, Level::High, OutputDrive::Standard),
             red: Output::new(p.P0_08, Level::High, OutputDrive::Standard),
@@ -228,8 +242,7 @@ async fn main(spawner: Spawner) {
     static SDC_MEM_CELL: StaticCell<sdc::Mem<SDC_MEM>> = StaticCell::new();
     let controller = defmt::unwrap!(build_sdc(sdc_p, rng, mpsl, SDC_MEM_CELL.init(sdc::Mem::new())));
 
-    let flash = mpsl::Flash::take(mpsl, p.NVMC);
-    ble::run(controller, flash, Address::random(addr)).await
+    ble::run(controller, store, Address::random(addr)).await
 }
 
 /// Restart into Nordic's USB bootloader, if the dongle has one.

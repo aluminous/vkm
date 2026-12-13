@@ -129,6 +129,14 @@
     </section>
 
     <section>
+      <h2>USB serial console</h2>
+      <p class="note">A debug console on a USB serial port. Off, the dongle is a plain USB keyboard and
+        mouse. Changing this restarts the dongle, which disconnects this page.</p>
+      <div class="row"><span class="what"><span class="name" id="usb-console">–</span></span>
+        <button id="usb-console-toggle">Turn on</button></div>
+    </section>
+
+    <section>
       <h2>Console</h2>
       <pre id="log"></pre>
       <form id="console">
@@ -275,6 +283,10 @@ function renderStatus() {
   $("version").textContent = status.version;
   $("switch-key").textContent = status.switch_key;
   $("pairing-note").hidden = !status.pairing;
+  if ("usb_console" in status) {
+    $("usb-console").textContent = status.usb_console ? "On" : "Off";
+    $("usb-console-toggle").textContent = status.usb_console ? "Turn off" : "Turn on";
+  }
 
   const hosts = $("hosts");
   hosts.replaceChildren();
@@ -450,6 +462,9 @@ $("scan").onclick = () => {
   $("scan-note").textContent = "Looking for 8 seconds. Put the keyboard or mouse in pairing mode.";
   send("device scan 8");
   setTimeout(() => { $("scan").disabled = false; }, 12000);
+};
+$("usb-console-toggle").onclick = () => {
+  if (status) send("console usb " + (status.usb_console ? "off" : "on"));
 };
 $("record").onclick = () => { send("hotkey record"); $("record-note").hidden = false; };
 $("clear-key").onclick = () => { send("hotkey clear"); $("record-note").hidden = true; };

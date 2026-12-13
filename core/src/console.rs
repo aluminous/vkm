@@ -93,6 +93,11 @@ pub static COMMANDS: &[Node] = &[
         ],
     ),
     group("log", "live event log on this console", &[leaf("on", "", ""), leaf("off", "", "")]),
+    group(
+        "console",
+        "the debug console on USB",
+        &[leaf("usb", "[on|off]", "offer a USB serial port with this console; changing it restarts the dongle")],
+    ),
     leaf("version", "", "firmware version"),
     leaf("reboot", "", "restart the dongle"),
     leaf("dfu", "", "restart into the USB bootloader, if one is installed"),
@@ -153,6 +158,8 @@ pub enum Command {
     ButtonMap { slot: u8, cid: u16, target: u16 },
     ButtonClear { slot: u8, cid: u16 },
     Log(bool),
+    /// `console usb [on|off]`; `None` shows the setting.
+    ConsoleUsb(Option<bool>),
     Version,
     Reboot,
     Dfu,
@@ -252,6 +259,13 @@ pub fn parse(line: &str) -> Result<Option<Command>, &'static str> {
         ("log", Some("on")) => Command::Log(true),
         ("log", Some("off")) => Command::Log(false),
         ("log", _) => return Err("log on | off"),
+        ("console", Some("usb")) => match t.next() {
+            None => Command::ConsoleUsb(None),
+            Some("on") => Command::ConsoleUsb(Some(true)),
+            Some("off") => Command::ConsoleUsb(Some(false)),
+            _ => return Err("console usb [on|off]"),
+        },
+        ("console", _) => return Err("console usb [on|off]"),
         ("version", _) => Command::Version,
         ("reboot", _) => Command::Reboot,
         ("dfu", _) => Command::Dfu,
@@ -647,6 +661,15 @@ mod tests {
         assert!(lines.is_empty());
         let (_, lines) = type_into(&mut e, b"\r");
         assert_eq!(lines[0].len(), LINE_MAX);
+    }
+
+    #[test]
+    fn console_usb_setting() {
+        assert!(matches!(parse("console usb"), Ok(Some(Command::ConsoleUsb(None)))));
+        assert!(matches!(parse("console usb on"), Ok(Some(Command::ConsoleUsb(Some(true))))));
+        assert!(matches!(parse("console usb off"), Ok(Some(Command::ConsoleUsb(Some(false))))));
+        assert!(parse("console usb maybe").is_err());
+        assert!(parse("console").is_err());
     }
 
     #[test]

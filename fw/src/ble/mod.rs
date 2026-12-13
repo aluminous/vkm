@@ -17,7 +17,6 @@ use embassy_sync::channel::Channel;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::Timer;
-use nrf_mpsl::Flash;
 use static_cell::StaticCell;
 use trouble_host::prelude::*;
 use vkm_core::router::Trigger;
@@ -59,7 +58,7 @@ pub struct Ctx<'a> {
     pub host_pairing: Signal<NoopRawMutex, ()>,
 }
 
-pub async fn run(controller: Ctrl, flash: Flash<'static>, address: Address) -> ! {
+pub async fn run(controller: Ctrl, store: Store, address: Address) -> ! {
     static RESOURCES: StaticCell<HostResources<Pool, CONNS, L2CAP_CHANNELS, 1, BONDS>> = StaticCell::new();
     let mut stack = core::mem::MaybeUninit::uninit();
     let stack = emplace(&mut stack, || {
@@ -73,7 +72,7 @@ pub async fn run(controller: Ctrl, flash: Flash<'static>, address: Address) -> !
     let mut ctx = core::mem::MaybeUninit::uninit();
     let ctx = emplace(&mut ctx, || Ctx {
         stack,
-        store: Mutex::new(Store::new(flash)),
+        store: Mutex::new(store),
         peers: RefCell::new(Peers::default()),
         buttons: RefCell::new(Default::default()),
         device_busy: [const { Cell::new(false) }; MAX_DEVICES],
@@ -230,6 +229,12 @@ async fn control(ctx: &Ctx<'_>) -> ! {
             }
             BleCmd::HostPairing => ctx.host_pairing.signal(()),
             BleCmd::Button { slot, op } => buttons::run(ctx, slot as usize, op).await,
+            BleCmd::UsbConsole(on) => {
+                ctx.store.lock().await.save_usb_console(on).await;
+                // Time for the answer to reach whoever asked.
+                Timer::after_millis(500).await;
+                cortex_m::peripheral::SCB::sys_reset();
+            }
             BleCmd::SaveSettings => {
                 let settings = Settings {
                     trigger: shared::trigger().map(|t| t.to_bytes()).unwrap_or_default(),

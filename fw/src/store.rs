@@ -26,6 +26,10 @@ pub struct PeerRecord {
 
 impl PostcardValue<'_> for PeerRecord {}
 
+/// What a dongle that has never been told otherwise does about the USB
+/// serial console.
+pub const USB_CONSOLE_DEFAULT: bool = false;
+
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Settings {
     /// `vkm_core::router::Trigger::to_bytes`, all zero for none.
@@ -33,6 +37,12 @@ pub struct Settings {
 }
 
 impl PostcardValue<'_> for Settings {}
+
+/// A single yes/no setting.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Flag(pub bool);
+
+impl PostcardValue<'_> for Flag {}
 
 /// Button remaps of a Logitech device: (control, acts as).
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -54,6 +64,8 @@ impl PostcardValue<'_> for RecentOrder {}
 pub enum Key {
     Settings,
     Recent,
+    /// Whether the USB device includes the serial console.
+    UsbConsole,
     Device(usize),
     Host(usize),
     /// Button remaps of the device in this slot.
@@ -65,6 +77,7 @@ impl Key {
         match self {
             Key::Settings => 0x01,
             Key::Recent => 0x02,
+            Key::UsbConsole => 0x03,
             Key::Device(n) => 0x10 + n as u8,
             Key::Host(n) => 0x20 + n as u8,
             Key::Buttons(n) => 0x30 + n as u8,
@@ -133,6 +146,19 @@ impl Store {
     pub async fn save_recent(&mut self, recent: &RecentOrder) {
         if self.map.store_item(&mut self.buf, &Key::Recent.raw(), recent).await.is_err() {
             defmt::error!("store: could not write the host order");
+        }
+    }
+
+    pub async fn usb_console(&mut self) -> bool {
+        match self.map.fetch_item::<Flag>(&mut self.buf, &Key::UsbConsole.raw()).await {
+            Ok(Some(flag)) => flag.0,
+            _ => USB_CONSOLE_DEFAULT,
+        }
+    }
+
+    pub async fn save_usb_console(&mut self, on: bool) {
+        if self.map.store_item(&mut self.buf, &Key::UsbConsole.raw(), &Flag(on)).await.is_err() {
+            defmt::error!("store: could not write the usb console setting");
         }
     }
 

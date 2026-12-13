@@ -41,6 +41,7 @@ pub async fn task(button: Input<'static>, mut leds: Leds) -> ! {
     let mut ticker = Ticker::every(Duration::from_millis(TICK_MS as u64));
     let mut held = 0u32;
     let mut tick = 0u32;
+    let mut from_start = button.is_low();
     // Ticks left of the pulse that shows where input goes.
     let mut pulse = 0u32;
     let mut shown = (u8::MAX, false);
@@ -58,6 +59,12 @@ pub async fn task(button: Input<'static>, mut leds: Leds) -> ! {
 
         shared::switch_button_tick();
 
+        // A press that began before start-up asked for the serial console
+        // (see `main`); it is not also a switch or a pairing request.
+        if from_start {
+            from_start = button.is_low();
+            continue;
+        }
         // The 10 ms sampling period doubles as debouncing.
         if button.is_low() {
             held += 1;

@@ -105,9 +105,28 @@ pub fn execute(mut out: Console, line: &str) {
             LOG_ENABLED.store(on, Ordering::Relaxed);
             let _ = write!(out, "log {}\r\n", if on { "on" } else { "off" });
         }
+        Command::ConsoleUsb(None) => usb_console(out),
+        Command::ConsoleUsb(Some(on)) => {
+            if on == shared::USB_CONSOLE_STORED.load(Ordering::Relaxed) {
+                usb_console(out);
+            } else {
+                let _ = write!(out, "usb console {}: restarting\r\n", if on { "on" } else { "off" });
+                ble(out, BleCmd::UsbConsole(on));
+            }
+        }
         Command::Reboot => cortex_m::peripheral::SCB::sys_reset(),
         Command::Dfu => crate::reboot_to_bootloader(),
     }
+}
+
+fn usb_console(out: &mut Console) {
+    let stored = shared::USB_CONSOLE_STORED.load(Ordering::Relaxed);
+    let now = shared::USB_CONSOLE.load(Ordering::Relaxed);
+    let _ = write!(out, "usb console: {}", if stored { "on" } else { "off" });
+    if now && !stored {
+        let _ = out.write_str(" (on until the dongle is unplugged: the button was held at start)");
+    }
+    let _ = out.write_str("\r\n");
 }
 
 fn button(out: &mut Console, slot: u8, op: ButtonOp) {
@@ -177,10 +196,11 @@ fn json_status(out: &mut Console) {
     shared::read_status(|s| {
         let _ = write!(
             out,
-            "{{\"type\":\"status\",\"version\":{},\"active\":{},\"pairing\":{},\"switch_key\":{},\"hosts\":[",
+            "{{\"type\":\"status\",\"version\":{},\"active\":{},\"pairing\":{},\"usb_console\":{},\"switch_key\":{},\"hosts\":[",
             Json(VERSION),
             active,
             s.host_pairing,
+            shared::USB_CONSOLE_STORED.load(Ordering::Relaxed),
             Json(&key)
         );
         let _ = write!(out, "{{\"id\":0,\"name\":\"usb\",\"paired\":true,\"connected\":{}}}", s.usb_ready);

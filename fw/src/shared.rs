@@ -118,15 +118,10 @@ pub static DEVICE_LEDS: [Signal<M, u8>; MAX_DEVICES] = [const { Signal::new() };
 /// Something was printed on the console outside a command: the serial
 /// console draws its prompt (and whatever is being typed) again.
 pub static REDRAW_USB: Signal<M, ()> = Signal::new();
-/// The same for the console over Bluetooth.
-pub static REDRAW_BLE: Signal<M, ()> = Signal::new();
 
 /// Draw the console prompt again after printing something unprompted.
 pub fn prompt() {
     REDRAW_USB.signal(());
-    if CONSOLE_BLE_OPEN.load(Ordering::Relaxed) {
-        REDRAW_BLE.signal(());
-    }
 }
 
 /// When a keyboard or mouse last sent input, in milliseconds since boot.
@@ -149,16 +144,17 @@ pub static BLE_CMD: Channel<M, BleCmd, 4> = Channel::new();
 
 /// Console output towards the USB serial port and towards Bluetooth.
 pub static CONSOLE_USB: Pipe<M, 4096> = Pipe::new();
-pub static CONSOLE_BLE: Pipe<M, 1024> = Pipe::new();
 /// The configuration stream: the same console, for a program instead of a
 /// person. See "Configuration protocol" in the README.
 pub static CONSOLE_CFG: Pipe<M, 4096> = Pipe::new();
 /// A terminal has the USB serial port open (DTR is set).
 pub static CONSOLE_USB_OPEN: AtomicBool = AtomicBool::new(false);
-/// A Bluetooth host has subscribed to the console.
-pub static CONSOLE_BLE_OPEN: AtomicBool = AtomicBool::new(false);
 /// A configuration tool is connected.
 pub static CONSOLE_CFG_OPEN: AtomicBool = AtomicBool::new(false);
+/// The USB device was built with the serial console this time.
+pub static USB_CONSOLE: AtomicBool = AtomicBool::new(false);
+/// The stored setting: build it with the serial console at every start.
+pub static USB_CONSOLE_STORED: AtomicBool = AtomicBool::new(false);
 /// `log on`: print events as they happen.
 pub static LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -172,6 +168,8 @@ pub enum BleCmd {
     HostPairing,
     /// Write the settings (switch key) to flash.
     SaveSettings,
+    /// Store whether USB offers the serial console, then restart.
+    UsbConsole(bool),
     /// Button remapping of the Logitech device in `slot`.
     Button { slot: u8, op: ButtonOp },
 }
@@ -606,7 +604,6 @@ pub fn hidpp_from_device(slot: usize, msg: Message) {
 #[derive(Clone, Copy, PartialEq, Eq, defmt::Format)]
 pub enum Console {
     Usb,
-    Ble,
     /// The configuration stream.
     Config,
     All,
@@ -619,9 +616,6 @@ impl Write for Console {
         let all = *self == Console::All;
         if (all || *self == Console::Usb) && CONSOLE_USB_OPEN.load(Ordering::Relaxed) {
             let _ = CONSOLE_USB.try_write(s.as_bytes());
-        }
-        if (all || *self == Console::Ble) && CONSOLE_BLE_OPEN.load(Ordering::Relaxed) {
-            let _ = CONSOLE_BLE.try_write(s.as_bytes());
         }
         if (all || *self == Console::Config) && CONSOLE_CFG_OPEN.load(Ordering::Relaxed) {
             let _ = CONSOLE_CFG.try_write(s.as_bytes());

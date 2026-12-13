@@ -8,21 +8,21 @@ use core::cell::Cell;
 use core::sync::atomic::Ordering;
 
 use embassy_futures::join::{join, join_array};
-use embassy_futures::select::{select, select5, Either, Either5};
+use embassy_futures::select::{select, select4, Either, Either4};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer};
 use heapless::{String, Vec};
 use trouble_host::prelude::*;
-use vkm_core::console::{LineEditor, SwitchTo};
+use vkm_core::console::SwitchTo;
 use vkm_core::hidpp::{Message, Origin};
 use vkm_core::report::{Out, BLE_REPORT_MAP, BLE_REPORT_MAP_LEN, HIDPP_LONG_LEN};
 
 use super::{Ctrl, Ctx, Pool};
 use crate::console;
 use crate::shared::{
-    self, Console, BLE_OUT, CONSOLE_BLE, CONSOLE_BLE_OPEN, CONSOLE_CFG, CONSOLE_CFG_OPEN, HIDPP_TO_BLE, MAX_BLE_HOSTS,
+    self, Console, BLE_OUT, CONSOLE_CFG, CONSOLE_CFG_OPEN, HIDPP_TO_BLE, MAX_BLE_HOSTS,
 };
 use crate::store::{Key, PeerRecord, CCCD_MAX};
 
@@ -31,7 +31,6 @@ const NAME: &str = "vkm";
 /// How long `host pair` keeps the door open.
 const PAIRING_WINDOW_SECS: u64 = 120;
 /// Console bytes per notification; fits the smallest ATT MTU.
-const CONSOLE_CHUNK: usize = 20;
 /// Largest piece of the configuration stream sent in one notification.
 const CONFIG_CHUNK: usize = 180;
 
@@ -43,7 +42,6 @@ struct Server {
     // Hosts read these two; the firmware never touches them again.
     _battery: BatteryService,
     _device_info: DeviceInfoService,
-    console: ConsoleService,
     config: ConfigService,
 }
 
@@ -92,16 +90,6 @@ struct DeviceInfoService {
     /// PnP ID: vendor ID source 2 (USB-IF), VID 0x1209, PID 0x0001, version 0.1.0.
     #[characteristic(uuid = "2a50", read, value = [0x02, 0x09, 0x12, 0x01, 0x00, 0x10, 0x00])]
     pnp_id: [u8; 7],
-}
-
-/// The console, using the UUIDs of the widely supported "Nordic UART
-/// Service" so that ordinary BLE terminal apps can talk to it.
-#[gatt_service(uuid = "6e400001-b5a3-f393-e0a9-e50e24dcca9e")]
-struct ConsoleService {
-    #[characteristic(uuid = "6e400002-b5a3-f393-e0a9-e50e24dcca9e", write, write_without_response, permissions(encrypted))]
-    rx: Vec<u8, 64>,
-    #[characteristic(uuid = "6e400003-b5a3-f393-e0a9-e50e24dcca9e", notify, permissions(encrypted))]
-    tx: Vec<u8, CONSOLE_CHUNK>,
 }
 
 /// The configuration stream (see "Configuration protocol" in the README):
@@ -268,8 +256,6 @@ async fn session(ctx: &Ctx<'_>, server: &Server<'_>, conn: &GattConnection<'_, '
     // Set once the link is encrypted and the host has a slot.
     let slot: Cell<Option<usize>> = Cell::new(None);
     let ready: Signal<NoopRawMutex, usize> = Signal::new();
-    // Set when this host starts using the console.
-    let console_open: Signal<NoopRawMutex, ()> = Signal::new();
     // Set when this connection starts using the configuration stream.
     let config_open: Signal<NoopRawMutex, ()> = Signal::new();
 
@@ -280,26 +266,22 @@ async fn session(ctx: &Ctx<'_>, server: &Server<'_>, conn: &GattConnection<'_, '
         }
     };
     let ended = select(
-        select5(
-            events(ctx, server, conn, known, &slot, &ready, &console_open, &config_open),
+        select4(
+            events(ctx, server, conn, known, &slot, &ready, &config_open),
             outputs(server, conn, &ready),
-            console_output(server, conn, &console_open),
             kicked,
             timing(ctx, raw, &slot),
         ),
         config_output(server, conn, &config_open),
     )
     .await;
-    if let Either::First(Either5::Fourth(())) = ended {
+    if let Either::First(Either4::Third(())) = ended {
         raw.disconnect();
     }
     if config_open.signaled() {
         CONSOLE_CFG_OPEN.store(false, Ordering::Relaxed);
     }
 
-    if console_open.signaled() {
-        CONSOLE_BLE_OPEN.store(false, Ordering::Relaxed);
-    }
     if let Some(slot) = slot.get() {
         shared::with_status(|s| {
             s.hosts[slot].connected = false;
@@ -395,30 +377,14 @@ async fn events(
     known: Option<usize>,
     slot: &Cell<Option<usize>>,
     ready: &Signal<NoopRawMutex, usize>,
-    console_open: &Signal<NoopRawMutex, ()>,
     config_open: &Signal<NoopRawMutex, ()>,
 ) {
     let raw = conn.raw();
     // Whoever connects while pairing is open may use the configuration stream.
     let pairing_open = shared::read_status(|s| s.host_pairing);
-    let mut editor = LineEditor::new();
     let mut config_line: String<{ vkm_core::console::LINE_MAX }> = String::new();
     loop {
-        // Only the host that has the console open listens for redraws.
-        let redraw = async {
-            if console_open.signaled() {
-                shared::REDRAW_BLE.wait().await
-            } else {
-                core::future::pending().await
-            }
-        };
-        let event = match select(conn.next(), redraw).await {
-            Either::First(event) => event,
-            Either::Second(()) => {
-                editor.redraw(&mut Console::Ble);
-                continue;
-            }
-        };
+        let event = conn.next().await;
         match event {
             GattConnectionEvent::Disconnected { reason } => {
                 shared::trace(format_args!("disconnected known={:?} reason={:?}", known, reason));
@@ -581,20 +547,6 @@ async fn events(
                                     _ => {}
                                 }
                             }
-                        } else if handle == server.console.rx.handle && slot.get().is_some() {
-                            let mut out = Console::Ble;
-                            if !console_open.signaled() {
-                                CONSOLE_BLE_OPEN.store(true, Ordering::Relaxed);
-                                console_open.signal(());
-                                console::banner(&mut out);
-                                editor.redraw(&mut out);
-                            }
-                            for byte in data {
-                                if let Some(line) = editor.feed(*byte, &mut out) {
-                                    console::execute(out, &line);
-                                    editor.redraw(&mut out);
-                                }
-                            }
                         }
                     });
                 }
@@ -677,17 +629,3 @@ async fn config_output(server: &Server<'_>, conn: &GattConnection<'_, '_, Pool>,
     }
 }
 
-/// Sends console output to the host that has opened the console.
-async fn console_output(server: &Server<'_>, conn: &GattConnection<'_, '_, Pool>, open: &Signal<NoopRawMutex, ()>) {
-    // Wait without consuming the signal: it also marks the console as open.
-    while !open.signaled() {
-        Timer::after_millis(200).await;
-    }
-    let mut buf = [0u8; CONSOLE_CHUNK];
-    loop {
-        let n = CONSOLE_BLE.read(&mut buf).await;
-        if let Ok(chunk) = Vec::<u8, CONSOLE_CHUNK>::from_slice(&buf[..n]) {
-            let _ = server.console.tx.notify(conn, &chunk, false).await;
-        }
-    }
-}
