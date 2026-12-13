@@ -73,6 +73,8 @@
     On iPhone and iPad, Safari cannot do this; an app such as Bluefy can.
   </div>
 
+  <div id="problem" class="banner" hidden></div>
+
   <section id="intro">
     <h2>Connecting</h2>
     <p class="note">
@@ -164,12 +166,18 @@ class BluetoothTransport {
       optionalServices: [BluetoothTransport.SERVICE],
     });
     this.device.addEventListener("gattserverdisconnected", () => this.onClose());
+    this.chosen = true;
+    this.step = "connecting";
     const gatt = await this.device.gatt.connect();
+    this.step = "finding the configuration service";
     const service = await gatt.getPrimaryService(BluetoothTransport.SERVICE);
+    this.step = "finding its characteristics";
     this.rx = await service.getCharacteristic(BluetoothTransport.RX);
     const tx = await service.getCharacteristic(BluetoothTransport.TX);
     tx.addEventListener("characteristicvaluechanged", (e) => this.received(e.target.value));
+    this.step = "subscribing";
     await tx.startNotifications();
+    this.step = "";
   }
 
   received(view) {
@@ -412,12 +420,24 @@ $("connect").onclick = async () => {
   transport.onLine = onLine;
   transport.onClose = () => setConnected(false);
   $("state").textContent = "Connecting…";
+  $("problem").hidden = true;
   try {
     await transport.connect();
     link = transport;
     setConnected(true);
   } catch (e) {
-    $("state").textContent = e.name === "NotFoundError" ? "Not connected" : "Could not connect: " + e.message;
+    // Before a device is chosen the only failure is closing the chooser.
+    if (!transport.chosen) { $("state").textContent = "Not connected"; return; }
+    transport.close();
+    $("state").textContent = "Not connected";
+    let why = "Failed while " + transport.step + ": " + e.message;
+    if (transport.step.startsWith("finding")) {
+      why += " If this computer is one of the dongle's hosts, it may be remembering the dongle from before this feature existed: turn its Bluetooth off and on, and if that does not help, forget \"vkm\" there and pair it again.";
+    } else if (transport.step === "connecting") {
+      why += " Hold the dongle's button for two seconds to let this page in, then try again.";
+    }
+    $("problem").textContent = why;
+    $("problem").hidden = false;
   }
 };
 

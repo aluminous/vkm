@@ -35,7 +35,9 @@ const CONSOLE_CHUNK: usize = 20;
 /// Largest piece of the configuration stream sent in one notification.
 const CONFIG_CHUNK: usize = 180;
 
-#[gatt_server]
+// The server keeps each connection's subscriptions; its default is room
+// for a single connection, which turns every further one away.
+#[gatt_server(connections_max = MAX_BLE_HOSTS + 1)]
 struct Server {
     hid: HidService,
     // Hosts read these two; the firmware never touches them again.
