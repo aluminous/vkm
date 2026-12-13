@@ -181,7 +181,15 @@ class BluetoothTransport {
     this.rx = await this.during("finding its characteristics", service.getCharacteristic(BluetoothTransport.RX));
     const tx = await this.during("finding its characteristics", service.getCharacteristic(BluetoothTransport.TX));
     tx.addEventListener("characteristicvaluechanged", (e) => this.received(e.target.value));
-    await this.during("subscribing", tx.startNotifications());
+    // Chrome on Android, on a phone that is also paired as one of the
+    // dongle's hosts, never reports that subscribing finished although the
+    // dongle has switched notifications on. So wait only briefly for it.
+    this.step = "subscribing";
+    this.onStep(this.step);
+    const subscribed = tx.startNotifications().then(() => true);
+    subscribed.catch(() => {});
+    const waited = new Promise((resolve) => setTimeout(() => resolve(false), 4000));
+    this.confirmed = await Promise.race([subscribed, waited]);
     this.step = "";
   }
 
@@ -447,6 +455,7 @@ $("connect").onclick = async () => {
     await transport.connect();
     link = transport;
     setConnected(true);
+    if (!transport.confirmed) log("(the browser did not confirm subscribing; carrying on)");
   } catch (e) {
     // Before a device is chosen the only failure is closing the chooser.
     if (!transport.chosen) { $("state").textContent = "Not connected"; return; }
