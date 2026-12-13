@@ -192,8 +192,19 @@ mice, the switch key, Logitech button actions, and a console. The page is
 The computer or phone running the page does not have to be one of the dongle's
 hosts and does not become one. Because of that the dongle needs to be told to
 let it in: hold the dongle's button (or a trackball switch button) for two
-seconds, which opens it for two minutes. A paired host can use the page at any
-time.
+seconds, which opens it for two minutes, and pick "vkm setup" in the browser's
+list.
+
+"vkm setup" is a second identity: while the dongle is open for pairing it
+shows itself both as "vkm", the keyboard and mouse that hosts pair with, and
+under another Bluetooth address as "vkm setup", which only serves the page
+and cannot be paired with. A phone or computer that is already a host
+gets a separate connection for the page that way. That matters on Android,
+where Chrome cannot use the configuration service over the connection that
+Android's own keyboard handling is using. A computer that is a paired host can
+also pick "vkm" at any time, without the button; on a Mac that is quicker,
+because macOS takes about half a minute over a first connection to
+"vkm setup".
 
 ### Configuration protocol
 

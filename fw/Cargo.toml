@@ -41,6 +41,8 @@ trouble-host = { git = "https://github.com/embassy-rs/trouble.git", rev = "7bc1a
     "scan",
     "security",
     "legacy-pairing",
+    "extended-advertising",
+    "per-connection-address",
     "serde",
     "default-packet-pool",
     "default-packet-pool-size-32",

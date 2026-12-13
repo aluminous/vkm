@@ -5,7 +5,7 @@
 //! HID++ reports, plus a serial-style service that carries the console.
 
 use core::cell::Cell;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use embassy_futures::join::{join, join_array};
 use embassy_futures::select::{select, select4, Either, Either4};
@@ -28,6 +28,15 @@ use crate::store::{Key, PeerRecord, CCCD_MAX};
 
 /// Name computers see when pairing.
 const NAME: &str = "vkm";
+/// The name of the dongle's second identity, which only offers set-up.
+const SETUP_NAME: &str = "vkm setup";
+/// The configuration service's UUID as it goes into an advertisement.
+const CONFIG_UUID_LE: [u8; 16] = 0x8a1f0001_3c5e_4b7a_9d2e_766b6d636667_u128.to_le_bytes();
+/// The configuration stream belongs to the connection that last wrote to
+/// it: that one gets the replies. 0 is nobody.
+static CONFIG_OWNER: AtomicU32 = AtomicU32::new(0);
+static NEXT_SESSION: AtomicU32 = AtomicU32::new(1);
+
 /// How long `host pair` keeps the door open.
 const PAIRING_WINDOW_SECS: u64 = 120;
 /// Console bytes per notification; fits the smallest ATT MTU.
@@ -153,19 +162,32 @@ async fn worker<'a>(ctx: &'a Ctx<'a>, server: &Server<'_>, advertising: &Adverti
         }
         let conn = {
             let mut peripheral = advertising.lock().await;
-            let unneeded = async {
-                while advertising_needed() {
+            // While pairing is open the dongle shows itself twice: as the
+            // keyboard and mouse that hosts pair with, and under a second
+            // address as "vkm setup". A phone that is already a host then
+            // reaches the configuration service over a link of its own.
+            // (Chrome on Android cannot use the service on the link that
+            // Android's own keyboard handling is using.)
+            let pairing = shared::read_status(|s| s.host_pairing);
+            // Start over when there is no more need, or when the pairing
+            // window opens or closes, which changes what is shown.
+            let changed = async {
+                while advertising_needed() && shared::read_status(|s| s.host_pairing) == pairing {
                     Timer::after_millis(100).await;
                 }
             };
-            match select(advertise(&mut peripheral), unneeded).await {
+            match select(advertise(&mut peripheral, ctx.stack, pairing, ctx.setup_addr), changed).await {
                 Either::First(conn) => conn,
                 Either::Second(()) => continue,
             }
         };
         match conn {
             Ok(conn) => match conn.with_attribute_server(server) {
-                Ok(conn) => session(ctx, server, &conn).await,
+                Ok(conn) => {
+                    // Only the set-up identity has an address of its own.
+                    let setup = conn.raw().local_address().is_some();
+                    session(ctx, server, &conn, setup).await
+                }
                 Err(e) => {
                     defmt::warn!("gatt attach failed: {}", e);
                     shared::trace(format_args!("connection dropped: no room in the GATT server"));
@@ -188,11 +210,16 @@ fn advertising_needed() -> bool {
     pairing || (away && (shared::input_quiet() || !shared::target_ready(shared::active_target())))
 }
 
+/// Advertises until something connects: as the keyboard and mouse, and
+/// with `with_setup` also as the set-up identity.
 async fn advertise<'a>(
     peripheral: &mut Peripheral<'a, Ctrl, Pool>,
+    stack: &Stack<'_, Ctrl, Pool>,
+    with_setup: bool,
+    setup_addr: BdAddr,
 ) -> Result<Connection<'a, Pool>, BleHostError<nrf_sdc::Error>> {
-    let mut data = [0u8; 31];
-    let len = AdStructure::encode_slice(
+    let mut hid = [0u8; 31];
+    let hid_len = AdStructure::encode_slice(
         &[
             AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
             AdStructure::CompleteServiceUuids16(&[service::HUMAN_INTERFACE_DEVICE.to_le_bytes()]),
@@ -200,17 +227,44 @@ async fn advertise<'a>(
             AdStructure::Unknown { ty: 0x19, data: &[0xC0, 0x03] },
             AdStructure::CompleteLocalName(NAME.as_bytes()),
         ],
-        &mut data,
+        &mut hid,
     )?;
-    let advertiser = peripheral
-        .advertise(
-            &Default::default(),
-            Advertisement::ConnectableScannableUndirected {
-                adv_data: &data[..len],
+    let mut setup = [0u8; 31];
+    let setup_len = AdStructure::encode_slice(
+        &[
+            AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
+            AdStructure::CompleteServiceUuids128(&[CONFIG_UUID_LE]),
+        ],
+        &mut setup,
+    )?;
+    let mut setup_scan = [0u8; 31];
+    let setup_scan_len =
+        AdStructure::encode_slice(&[AdStructure::CompleteLocalName(SETUP_NAME.as_bytes())], &mut setup_scan)?;
+    // Both use the old packet format, which every host understands.
+    let sets = [
+        AdvertisementSet {
+            params: Default::default(),
+            data: Advertisement::ConnectableScannableUndirected {
+                adv_data: &hid[..hid_len],
                 scan_data: &[],
             },
-        )
-        .await?;
+            address: None,
+        },
+        AdvertisementSet {
+            params: Default::default(),
+            data: Advertisement::ConnectableScannableUndirected {
+                adv_data: &setup[..setup_len],
+                scan_data: &setup_scan[..setup_scan_len],
+            },
+            address: Some(setup_addr),
+        },
+    ];
+    let count = if with_setup { 2 } else { 1 };
+    // A connection stops only the identity it was made to. Stop the other
+    // one too, or the controller refuses to set them up again.
+    let _ = stack.command(bt_hci::cmd::le::LeSetExtAdvEnable::new(false, &[])).await;
+    let mut handles = AdvertisementSet::handles(&sets);
+    let advertiser = peripheral.advertise_ext(&sets[..count], &mut handles[..count]).await?;
     Ok(advertiser.accept().await?)
 }
 
@@ -224,17 +278,19 @@ fn find_slot(ctx: &Ctx<'_>, conn: &Connection<'_, Pool>) -> Option<usize> {
         .position(|r| r.as_ref().is_some_and(|r| r.bond.identity.match_identity(&identity)))
 }
 
-async fn session(ctx: &Ctx<'_>, server: &Server<'_>, conn: &GattConnection<'_, '_, Pool>) {
+async fn session(ctx: &Ctx<'_>, server: &Server<'_>, conn: &GattConnection<'_, '_, Pool>, setup: bool) {
     let raw = conn.raw();
-    let known = find_slot(ctx, raw);
+    // On the set-up identity nobody is a host, whoever they are elsewhere.
+    let known = if setup { None } else { find_slot(ctx, raw) };
     let pairing_open = shared::read_status(|s| s.host_pairing);
     shared::trace(format_args!(
-        "connected {} known={:?} pairing_open={}",
+        "connected {} known={:?} pairing_open={} setup={}",
         shared::Addr(&raw.peer_address().addr.into_inner()),
         known,
-        pairing_open
+        pairing_open,
+        setup
     ));
-    if known.is_none() && !pairing_open {
+    if known.is_none() && !pairing_open && !setup {
         // A stranger, and nobody asked for pairing.
         defmt::info!("rejecting unknown host");
         raw.disconnect();
@@ -243,7 +299,7 @@ async fn session(ctx: &Ctx<'_>, server: &Server<'_>, conn: &GattConnection<'_, '
     }
     // A known host may pair afresh while pairing is open: it is how a host
     // that has forgotten the dongle gets back in.
-    let _ = raw.set_bondable(known.is_none() || pairing_open);
+    let _ = raw.set_bondable(!setup && (known.is_none() || pairing_open));
     if let Some(slot) = known {
         ctx.host_kick[slot].reset();
         // Restore the notifications this host had switched on.
@@ -257,7 +313,7 @@ async fn session(ctx: &Ctx<'_>, server: &Server<'_>, conn: &GattConnection<'_, '
     let slot: Cell<Option<usize>> = Cell::new(None);
     let ready: Signal<NoopRawMutex, usize> = Signal::new();
     // Set when this connection starts using the configuration stream.
-    let config_open: Signal<NoopRawMutex, ()> = Signal::new();
+    let config_id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
     // When this host last asked for or wrote something, in ms since boot.
     let talked: Cell<Option<u32>> = Cell::new(None);
 
@@ -269,18 +325,18 @@ async fn session(ctx: &Ctx<'_>, server: &Server<'_>, conn: &GattConnection<'_, '
     };
     let ended = select(
         select4(
-            events(ctx, server, conn, known, &slot, &ready, &config_open, &talked),
+            events(ctx, server, conn, known, setup, &slot, &ready, config_id, &talked),
             outputs(server, conn, &ready),
             kicked,
             timing(ctx, raw, &slot, &talked),
         ),
-        config_output(server, conn, &config_open),
+        config_output(server, conn, config_id),
     )
     .await;
     if let Either::First(Either4::Third(())) = ended {
         raw.disconnect();
     }
-    if config_open.signaled() {
+    if CONFIG_OWNER.compare_exchange(config_id, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
         CONSOLE_CFG_OPEN.store(false, Ordering::Relaxed);
     }
 
@@ -378,14 +434,15 @@ async fn events(
     server: &Server<'_>,
     conn: &GattConnection<'_, '_, Pool>,
     known: Option<usize>,
+    setup: bool,
     slot: &Cell<Option<usize>>,
     ready: &Signal<NoopRawMutex, usize>,
-    config_open: &Signal<NoopRawMutex, ()>,
+    config_id: u32,
     talked: &Cell<Option<u32>>,
 ) {
     let raw = conn.raw();
     // Whoever connects while pairing is open may use the configuration stream.
-    let pairing_open = shared::read_status(|s| s.host_pairing);
+    let pairing_open = setup || shared::read_status(|s| s.host_pairing);
     let mut config_line: String<{ vkm_core::console::LINE_MAX }> = String::new();
     loop {
         let event = conn.next().await;
@@ -421,6 +478,10 @@ async fn events(
                     host_ready(known, slot, ready);
                 }
                 (Some(known), None) => host_ready(known, slot, ready),
+                (None, _) if setup => {
+                    // The set-up identity is not a keyboard to pair with.
+                    raw.disconnect();
+                }
                 (None, Some(bond)) => {
                     let free = ctx.peers.borrow().hosts.iter().position(|r| r.is_none());
                     let free = match free {
@@ -531,12 +592,11 @@ async fn events(
                         } else if handle == server.config.rx.handle && (slot.get().is_some() || pairing_open) {
                             // From a host, or from a stranger who was let
                             // in because pairing is open (see `session`).
-                            if !config_open.signaled() {
+                            if CONFIG_OWNER.swap(config_id, Ordering::Relaxed) != config_id {
                                 shared::trace(format_args!("configuration stream opened"));
                                 let mut stale = [0u8; 64];
                                 while CONSOLE_CFG.try_read(&mut stale).is_ok() {}
                                 CONSOLE_CFG_OPEN.store(true, Ordering::Relaxed);
-                                config_open.signal(());
                             }
                             for byte in data {
                                 match *byte {
@@ -558,8 +618,11 @@ async fn events(
                 match event.accept() {
                     Ok(reply) => {
                         reply.send().await;
+
                     }
-                    Err(e) => defmt::warn!("gatt reply failed: {}", e),
+                    Err(e) => {
+                        defmt::warn!("gatt reply failed: {}", e);
+                    }
                 }
                 // A write may have switched notifications on or off:
                 // remember that for the next time this host connects.
@@ -619,15 +682,21 @@ async fn outputs(server: &Server<'_>, conn: &GattConnection<'_, '_, Pool>, ready
 }
 
 /// Sends the configuration stream to the connection that is using it.
-async fn config_output(server: &Server<'_>, conn: &GattConnection<'_, '_, Pool>, open: &Signal<NoopRawMutex, ()>) {
-    while !open.signaled() {
-        Timer::after_millis(100).await;
-    }
+async fn config_output(server: &Server<'_>, conn: &GattConnection<'_, '_, Pool>, id: u32) {
     let mut buf = [0u8; CONFIG_CHUNK];
     loop {
+        if CONFIG_OWNER.load(Ordering::Relaxed) != id {
+            Timer::after_millis(100).await;
+            continue;
+        }
         // A notification carries three bytes less than the link's packet size.
         let room = (conn.raw().att_mtu() as usize).saturating_sub(3).clamp(20, CONFIG_CHUNK);
-        let n = CONSOLE_CFG.read(&mut buf[..room]).await;
+        // Never wait inside a read: another connection may take the stream
+        // over meanwhile, and its replies would end up here.
+        let Ok(n) = CONSOLE_CFG.try_read(&mut buf[..room]) else {
+            Timer::after_millis(10).await;
+            continue;
+        };
         if let Ok(chunk) = Vec::<u8, CONFIG_CHUNK>::from_slice(&buf[..n]) {
             let _ = server.config.tx.notify(conn, &chunk, false).await;
         }

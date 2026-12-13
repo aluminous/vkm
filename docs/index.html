@@ -79,7 +79,12 @@
     <h2>Connecting</h2>
     <p class="note">
       Hold the dongle's button, or your switch button, for two seconds. The dongle's blue light
-      blinks quickly and it accepts this page for the next two minutes. Then press Connect and pick "vkm".
+      blinks quickly and it accepts this page for the next two minutes. Then press Connect and pick
+      "vkm setup".
+    </p>
+    <p class="note">
+      A computer that is already one of the dongle's hosts can skip the button and pick "vkm".
+      On an Android phone always pick "vkm setup".
     </p>
     <p class="note">
       This page only configures the dongle. Connecting it does not make this computer or phone
@@ -171,7 +176,10 @@ class BluetoothTransport {
 
   async connect() {
     this.device = await navigator.bluetooth.requestDevice({
-      filters: [{ namePrefix: "vkm" }],
+      // "vkm setup" is the dongle's set-up identity, on the air while it
+      // is open for pairing. A computer that is already one of its hosts
+      // also finds it as "vkm", through the connection it has.
+      filters: [{ name: "vkm setup" }, { services: [BluetoothTransport.SERVICE] }],
       optionalServices: [BluetoothTransport.SERVICE],
     });
     this.device.addEventListener("gattserverdisconnected", () => this.onClose());
@@ -181,15 +189,7 @@ class BluetoothTransport {
     this.rx = await this.during("finding its characteristics", service.getCharacteristic(BluetoothTransport.RX));
     const tx = await this.during("finding its characteristics", service.getCharacteristic(BluetoothTransport.TX));
     tx.addEventListener("characteristicvaluechanged", (e) => this.received(e.target.value));
-    // Chrome on Android, on a phone that is also paired as one of the
-    // dongle's hosts, never reports that subscribing finished although the
-    // dongle has switched notifications on. So wait only briefly for it.
-    this.step = "subscribing";
-    this.onStep(this.step);
-    const subscribed = tx.startNotifications().then(() => true);
-    subscribed.catch(() => {});
-    const waited = new Promise((resolve) => setTimeout(() => resolve(false), 4000));
-    this.confirmed = await Promise.race([subscribed, waited]);
+    await this.during("subscribing", tx.startNotifications());
     this.step = "";
   }
 
@@ -455,7 +455,6 @@ $("connect").onclick = async () => {
     await transport.connect();
     link = transport;
     setConnected(true);
-    if (!transport.confirmed) log("(the browser did not confirm subscribing; carrying on)");
   } catch (e) {
     // Before a device is chosen the only failure is closing the chooser.
     if (!transport.chosen) { $("state").textContent = "Not connected"; return; }
@@ -466,6 +465,8 @@ $("connect").onclick = async () => {
       why += " If this computer is one of the dongle's hosts, it may be remembering the dongle from before this feature existed: turn its Bluetooth off and on, and if that does not help, forget \"vkm\" there and pair it again.";
     } else if (transport.step === "connecting") {
       why += " Hold the dongle's button for two seconds to let this page in, then try again.";
+    } else if (transport.step === "subscribing") {
+      why += " Android does this on a phone that is also one of the dongle's hosts, when \"vkm\" is picked. Hold the dongle's button for two seconds and pick \"vkm setup\" instead.";
     }
     $("problem").textContent = why;
     $("problem").hidden = false;

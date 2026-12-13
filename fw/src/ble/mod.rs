@@ -56,10 +56,12 @@ pub struct Ctx<'a> {
     pub host_kick: [Signal<NoopRawMutex, ()>; MAX_BLE_HOSTS],
     pub central_cmd: Channel<NoopRawMutex, central::Cmd, 4>,
     pub host_pairing: Signal<NoopRawMutex, ()>,
+    /// The address of the set-up identity.
+    pub setup_addr: BdAddr,
 }
 
 pub async fn run(controller: Ctrl, store: Store, address: Address) -> ! {
-    static RESOURCES: StaticCell<HostResources<Pool, CONNS, L2CAP_CHANNELS, 1, BONDS>> = StaticCell::new();
+    static RESOURCES: StaticCell<HostResources<Pool, CONNS, L2CAP_CHANNELS, 2, BONDS>> = StaticCell::new();
     let mut stack = core::mem::MaybeUninit::uninit();
     let stack = emplace(&mut stack, || {
         trouble_host::new(controller, RESOURCES.init(HostResources::new()))
@@ -68,6 +70,14 @@ pub async fn run(controller: Ctrl, store: Store, address: Address) -> ! {
             .build()
     });
     let stack = &*stack;
+
+    // The dongle's second identity (see `peripheral`) is a relative of
+    // the main address.
+    let setup_addr = {
+        let mut setup = address.addr.into_inner();
+        setup[0] ^= 0x01;
+        BdAddr::new(setup)
+    };
 
     let mut ctx = core::mem::MaybeUninit::uninit();
     let ctx = emplace(&mut ctx, || Ctx {
@@ -80,6 +90,7 @@ pub async fn run(controller: Ctrl, store: Store, address: Address) -> ! {
         host_kick: [const { Signal::new() }; MAX_BLE_HOSTS],
         central_cmd: Channel::new(),
         host_pairing: Signal::new(),
+        setup_addr,
     });
     let ctx = &*ctx;
 

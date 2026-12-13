@@ -58,55 +58,65 @@ pub struct ScanHandler;
 impl EventHandler for ScanHandler {
     fn on_adv_reports(&self, mut reports: LeAdvReportsIter<'_>) {
         while let Some(Ok(report)) = reports.next() {
-            let mut hid = false;
-            let mut name: Option<&[u8]> = None;
-            // Advertising data is a list of [length, type, data…] structures.
-            let mut data = report.data;
-            while let [len, rest @ ..] = data {
-                let len = *len as usize;
-                if len == 0 || len > rest.len() {
-                    break;
-                }
-                let (ty, value) = (rest[0], &rest[1..len]);
-                match ty {
-                    // 16-bit service UUIDs (incomplete / complete list)
-                    0x02 | 0x03 => hid |= value.chunks_exact(2).any(|u| u == HID_SERVICE.to_le_bytes()),
-                    // Appearance: 0x03C0..=0x03FF is the HID category
-                    0x19 if value.len() == 2 => hid |= u16::from_le_bytes([value[0], value[1]]) >> 6 == 0x0F,
-                    0x08 | 0x09 => name = Some(value),
-                    _ => {}
-                }
-                data = &rest[len..];
-            }
-            let addr = Address::new(report.addr_kind, report.addr);
-            SCAN.lock(|scan| {
-                let mut scan = scan.borrow_mut();
-                let index = match scan.iter().position(|e| e.addr == addr) {
-                    Some(i) => i,
-                    // The name often arrives separately, in the scan response,
-                    // so only the first sighting has to look like a HID device.
-                    None if hid => {
-                        let entry = ScanEntry { addr, name: String::new(), rssi: report.rssi };
-                        if scan.push(entry).is_err() {
-                            return;
-                        }
-                        scan.len() - 1
-                    }
-                    None => return,
-                };
-                let entry = &mut scan[index];
-                entry.rssi = report.rssi;
-                if let Some(name) = name.and_then(|n| core::str::from_utf8(n).ok()) {
-                    entry.name.clear();
-                    for c in name.chars() {
-                        if entry.name.push(c).is_err() {
-                            break;
-                        }
-                    }
-                }
-            });
+            seen(Address::new(report.addr_kind, report.addr), report.rssi, report.data);
         }
     }
+
+    fn on_ext_adv_reports(&self, mut reports: LeExtAdvReportsIter<'_>) {
+        while let Some(Ok(report)) = reports.next() {
+            seen(Address::new(report.addr_kind, report.addr), report.rssi, report.data);
+        }
+    }
+}
+
+/// Notes one advertisement if it comes from a HID device.
+fn seen(addr: Address, rssi: i8, data: &[u8]) {
+    let mut hid = false;
+    let mut name: Option<&[u8]> = None;
+    // Advertising data is a list of [length, type, data…] structures.
+    let mut data = data;
+    while let [len, rest @ ..] = data {
+        let len = *len as usize;
+        if len == 0 || len > rest.len() {
+            break;
+        }
+        let (ty, value) = (rest[0], &rest[1..len]);
+        match ty {
+            // 16-bit service UUIDs (incomplete / complete list)
+            0x02 | 0x03 => hid |= value.chunks_exact(2).any(|u| u == HID_SERVICE.to_le_bytes()),
+            // Appearance: 0x03C0..=0x03FF is the HID category
+            0x19 if value.len() == 2 => hid |= u16::from_le_bytes([value[0], value[1]]) >> 6 == 0x0F,
+            0x08 | 0x09 => name = Some(value),
+            _ => {}
+        }
+        data = &rest[len..];
+    }
+    SCAN.lock(|scan| {
+        let mut scan = scan.borrow_mut();
+        let index = match scan.iter().position(|e| e.addr == addr) {
+            Some(i) => i,
+            // The name often arrives separately, in the scan response,
+            // so only the first sighting has to look like a HID device.
+            None if hid => {
+                let entry = ScanEntry { addr, name: String::new(), rssi };
+                if scan.push(entry).is_err() {
+                    return;
+                }
+                scan.len() - 1
+            }
+            None => return,
+        };
+        let entry = &mut scan[index];
+        entry.rssi = rssi;
+        if let Some(name) = name.and_then(|n| core::str::from_utf8(n).ok()) {
+            entry.name.clear();
+            for c in name.chars() {
+                if entry.name.push(c).is_err() {
+                    break;
+                }
+            }
+        }
+    });
 }
 
 /// Looking for a device takes the radio away from the links that are up,
@@ -176,7 +186,7 @@ async fn manager<'a>(ctx: &'a Ctx<'a>, central: &mut Central<'a, Ctrl, Pool>, qu
             if wanted.is_empty() || !quiet {
                 core::future::pending().await
             } else {
-                central.connect(&config).await
+                central.connect_ext(&config).await
             }
         };
         let input_changed = async {
@@ -214,6 +224,7 @@ async fn manager<'a>(ctx: &'a Ctx<'a>, central: &mut Central<'a, Ctrl, Pool>, qu
             }
             Either::First(Err(e)) => {
                 defmt::warn!("connect failed: {}", defmt::Debug2Format(&e));
+                shared::trace(format_args!("device connect failed: {:?}", e));
                 Timer::after_secs(1).await;
             }
             Either::Second(Cmd::Refresh) => {}
@@ -234,7 +245,17 @@ async fn scan(central: &mut Central<'_, Ctrl, Pool>, seconds: u8) {
         ..Default::default()
     };
     let mut scanner = Scanner::new(central);
-    match scanner.scan(&config).await {
+    // The search for paired devices was just interrupted for this, and the
+    // controller refuses to scan until it has wound that down.
+    let mut started = scanner.scan_ext(&config).await;
+    for _ in 0..20 {
+        if started.is_ok() {
+            break;
+        }
+        Timer::after_millis(50).await;
+        started = scanner.scan_ext(&config).await;
+    }
+    match started {
         Ok(session) => {
             Timer::after_secs(seconds as u64).await;
             drop(session);
@@ -289,7 +310,7 @@ async fn pair<'a>(ctx: &'a Ctx<'a>, central: &mut Central<'a, Ctrl, Pool>, queue
         connect_params: connect_params(),
         scan_config: connect_scan(&targets),
     };
-    match with_timeout(Duration::from_secs(15), central.connect(&config)).await {
+    match with_timeout(Duration::from_secs(15), central.connect_ext(&config)).await {
         Ok(Ok(conn)) => {
             shared::announce(format_args!("connected, pairing ..."));
             ctx.device_busy[slot].set(true);

@@ -49,7 +49,7 @@ bind_interrupts!(struct Irqs {
 const ACL_SIZE: u16 = 251;
 /// Memory for the radio controller. It logs a warning with the exact
 /// amount it needs if this is more than necessary, and fails if it is less.
-const SDC_MEM: usize = 49152;
+const SDC_MEM: usize = 53248;
 
 #[embassy_executor::task]
 async fn mpsl_task(mpsl: &'static MultiprotocolServiceLayer<'static>) -> ! {
@@ -63,10 +63,17 @@ fn build_sdc<'d, const N: usize>(
     mem: &'d mut sdc::Mem<N>,
 ) -> Result<sdc::SoftdeviceController<'d>, sdc::Error> {
     sdc::Builder::new()?
+        // The extended variants are there for the dongle's second
+        // advertising identity (see `ble::peripheral`). The controller
+        // refuses legacy commands once extended ones are in use, so
+        // scanning and connecting use them too.
         .support_adv()
+        .support_ext_adv()
         .support_peripheral()
         .support_scan()
+        .support_ext_scan()
         .support_central()
+        .support_ext_central()
         .support_dle_central()
         .support_dle_peripheral()
         .support_phy_update_central()
@@ -74,6 +81,7 @@ fn build_sdc<'d, const N: usize>(
         .support_le_2m_phy()
         .central_count(shared::MAX_DEVICES as u8)?
         .peripheral_count(shared::MAX_BLE_HOSTS as u8 + 1)?
+        .adv_count(2)?
         .buffer_cfg(ACL_SIZE, ACL_SIZE, 3, 3)?
         .build(p, rng, mpsl, mem)
 }
@@ -240,7 +248,15 @@ async fn main(spawner: Spawner) {
     rng.blocking_fill_bytes(&mut seed);
     csprng::seed(seed);
     static SDC_MEM_CELL: StaticCell<sdc::Mem<SDC_MEM>> = StaticCell::new();
-    let controller = defmt::unwrap!(build_sdc(sdc_p, rng, mpsl, SDC_MEM_CELL.init(sdc::Mem::new())));
+    let controller = match build_sdc(sdc_p, rng, mpsl, SDC_MEM_CELL.init(sdc::Mem::new())) {
+        Ok(controller) => controller,
+        Err(e) => {
+            // Without Bluetooth there is no way in except the bootloader.
+            defmt::error!("controller: {}", defmt::Debug2Format(&e));
+            shared::trace(format_args!("controller did not start: {:?}", e));
+            reboot_to_bootloader()
+        }
+    };
 
     ble::run(controller, store, Address::random(addr)).await
 }
