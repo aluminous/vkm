@@ -14,12 +14,21 @@
 //  Features:
 //    * flexure button in the lid over SW1 (switch host / hold to pair)
 //    * light holes over LD1 (USB host) and LD2 (Bluetooth hosts)
-//    * pin-hole for RESET (SW2), used to enter the USB bootloader
-//    * USB-A tongue fully exposed; the case front is flush with the PCB
-//      shoulders so insertion depth is preserved
+//    * pin-hole in the back end for RESET (SW2, used to enter the USB
+//      bootloader): SW2 is side-actuated and faces the antenna end, so a
+//      paperclip pushed in through the back reaches it
+//    * USB-A tongue fully exposed; the case front hugs the 45-degree taper
+//      behind the plug and sits behind the point where the taper meets the
+//      port, so insertion depth is unchanged
 //
-//  Coordinates (mm): x = 0 at the PCB shoulder (where the USB tongue
-//  meets the board body), +x toward the antenna; y = 0 on the board
+//  Board dimensions are from Nordic's PCA10059 Schematic and PCB drawing
+//  (rev 1.0.0, 2018-06-15) and the nRF52840 Dongle User Guide v1.1.
+//  Component positions were measured off those drawings (+-0.1 mm).
+//  Nordic does not publish PCB thickness or part heights: measure
+//  pcb_t and sw1_h on your dongle before printing.
+//
+//  Coordinates (mm): x = 0 where the full-width board body ends and the
+//  45-degree taper toward the USB plug begins, +x toward the antenna; y = 0 on the board
 //  centre line; z = 0 at the bottom of the case.
 //
 //  Print: TRAY floor-down, LID roof-down, 0.2 mm layers, no supports.
@@ -31,22 +40,24 @@
 part = "assembly";
 
 /* ---------------- BOARD ---------------- */
-pcb_l       = 33.0;    // board body length, shoulder -> antenna end
-pcb_w       = 15.5;    // board body width
-pcb_t       = 1.6;     // PCB thickness
-tongue_w    = 12.0;    // USB-A tongue width
-tongue_l    = 12.0;    // USB-A tongue length (preview only)
+pcb_l       = 30.03;   // full-width body, taper start -> antenna end (Nordic)
+pcb_w       = 15.24;   // body width (Nordic)
+pcb_t       = 1.6;     // PCB thickness - NOT published, measure yours
+tongue_w    = 12.02;   // USB-A tongue width (Nordic)
+tongue_l    = 14.40;   // USB-A tongue length after the taper (Nordic)
+taper       = (pcb_w - tongue_w) / 2;   // 45-degree taper, 1.61 mm
 bot_clear   = 0.8;     // space under the PCB for bottom-side pads
 top_clear   = 3.2;     // space above the PCB for parts
 
-sw1_pos     = [17.0, 0.0];   // user button SW1 centre
-sw1_h       = 1.6;           // SW1 actuator height above PCB top
-led_pos     = [[22.0, -3.5], // LD1 (green)
-               [22.0,  3.5]];// LD2 (RGB)
-reset_side  = true;          // true: SW2 is pressed from the -y edge
-reset_x     = 25.0;
-reset_y     = 0;             // used when reset_side = false
-reset_z     = 0.8;           // SW2 actuator height above PCB top
+// positions measured from Nordic's drawings; seen from the component
+// side, +y is the edge with the 1.10 ... VDD OUT, VBUS pads and -y the
+// edge with the 0.10 ... 0.13 pads
+sw1_pos     = [19.43, -2.88];  // user button SW1 plunger centre
+sw1_h       = 2.5;             // SW1 top above PCB - NOT published, measure
+led_pos     = [[1.83,  4.07],  // LD1 (green, USB host)
+               [1.83, -4.08]]; // LD2 (RGB, Bluetooth hosts)
+reset_pos   = [24.93, -2.83];  // SW2 actuator tip (faces the antenna end)
+reset_z     = 0.8;             // SW2 actuator centre above PCB top
 
 /* ---------------- CASE ---------------- */
 clr         = 0.25;    // board-to-case clearance per side
@@ -56,7 +67,7 @@ end_wall    = 1.6;     // back wall
 floor_t     = 1.2;
 roof_t      = 1.4;
 ledge       = 0.9;     // ledge the PCB rests on
-stop_t      = 0.8;     // shoulder stops in front of the PCB (x < 0)
+stop_t      = 0.8;     // front cheeks that hug the taper (x < 0)
 notch_w     = 12.6;    // opening around the USB tongue (port mouth ~12.5)
 
 // hidden snaps (cantilevers hinged at one end, flexing inward)
@@ -77,7 +88,7 @@ nub_d       = 2.6;
 nub_gap     = 0.2;
 
 led_d       = 2.2;
-reset_d     = 1.8;
+reset_d     = 1.8;     // fits a straightened paperclip
 pad_sz      = [2.0, 1.6];
 
 $fn = 48;
@@ -114,7 +125,15 @@ module outer_shape() {
         linear_extrude(xe - x0) polygon(pts);
 }
 
-module notch() box([x0-1, -notch_w/2, -1], [0+eps, notch_w/2, H+1]);
+// opening at the front: follows the board's 45-degree taper (plus
+// clearance) so the cheeks hold the board, then the plug passes through
+module notch() {
+    w0 = W/2;                 // at x = 0
+    d  = w0 - notch_w/2;      // where the taper reaches the notch width
+    translate([0, 0, -1]) linear_extrude(H + 2)
+        polygon([[eps, w0], [-d, notch_w/2], [x0 - 1, notch_w/2],
+                 [x0 - 1, -notch_w/2], [-d, -notch_w/2], [eps, -w0]]);
+}
 
 /* =================== TRAY =================== */
 module tray() {
@@ -140,8 +159,8 @@ module tray() {
                 cube([3.6, lip_fit + bump + 0.1 + eps, c_hi - c_lo]);
         }
 
-        // pry notch at the back, on the parting line
-        translate([xe - 1.2, -3, zt - 0.6]) cube([2, 6, 1]);
+        // pry notch at the back, on the parting line (beside the reset hole)
+        translate([xe - 1.2, 1.5, zt - 0.6]) cube([2, 5, 1]);
     }
 }
 
@@ -201,11 +220,11 @@ module lid() {
         for (p = led_pos)
             translate([p[0], p[1], H - roof_t - 1]) cylinder(d = led_d, h = roof_t + 2);
 
-        if (reset_side)
-            translate([reset_x, -half_w - 1, zt + reset_z]) rotate([-90, 0, 0])
-                cylinder(d = reset_d, h = half_w - W/2 + 1 + eps);
-        else
-            translate([reset_x, reset_y, H - roof_t - 1]) cylinder(d = reset_d, h = roof_t + 2);
+        // reset pin-hole through the back wall, with a lead-in cone
+        translate([L - 1, reset_pos[1], zt + reset_z]) rotate([0, 90, 0]) {
+            cylinder(d = reset_d, h = end_wall + 2);
+            translate([0, 0, end_wall + 1 - 0.8]) cylinder(d1 = reset_d, d2 = reset_d + 1.6, h = 0.8 + eps);
+        }
     }
 }
 
@@ -224,16 +243,23 @@ module snap_bump(s) {
 module dongle() {
     color("DarkGreen") {
         box([0, -pcb_w/2, zb], [pcb_l, pcb_w/2, zt]);
-        box([-tongue_l, -tongue_w/2, zb], [0, tongue_w/2, zt]);
+        translate([0, 0, zb]) linear_extrude(pcb_t)
+            polygon([[0, pcb_w/2], [-taper, tongue_w/2], [-taper - tongue_l, tongue_w/2],
+                     [-taper - tongue_l, -tongue_w/2], [-taper, -tongue_w/2], [0, -pcb_w/2]]);
     }
     color("Gold") for (i = [0:3])
-        translate([-tongue_l + 1, -4.5 + i*2.5 - 0.5 + (i > 1 ? 0.5 : 0), zt])
+        translate([-taper - tongue_l + 1, -4.5 + i*2.5 - 0.5 + (i > 1 ? 0.5 : 0), zt])
             cube([i == 0 || i == 3 ? 7.5 : 6.5, 1.0, 0.05]);
-    color("Black") translate([7, 0, zt + 0.45]) cube([7, 7, 0.9], center = true);
-    color("WhiteSmoke") translate([sw1_pos[0], sw1_pos[1], zt + sw1_h/2])
-        cube([3.5, 5, sw1_h], center = true);
-    color("White") for (p = led_pos) translate([p[0], p[1], zt + 0.35]) cube([1.6, 0.8, 0.7], center = true);
-    color("Silver") if (reset_side) translate([reset_x, -pcb_w/2 + 1, zt + reset_z]) cube([3, 2, 1.6], center = true);
+    color("Black") translate([12.9, 0, zt + 0.45]) cube([7, 7, 0.9], center = true);   // U1
+    color("Silver") translate([sw1_pos[0], sw1_pos[1], zt + (sw1_h - 0.5)/2])
+        cube([3.1, 4.2, sw1_h - 0.5], center = true);
+    color("WhiteSmoke") translate([sw1_pos[0], sw1_pos[1], zt]) scale([2.2/3, 1, 1])
+        cylinder(d = 3, h = sw1_h);
+    color("White") for (p = led_pos) translate([p[0], p[1], zt + 0.35]) cube([0.9, 2.0, 0.7], center = true);
+    color("Silver") translate([reset_pos[0] - 0.6 - 2.7/2, reset_pos[1], zt + reset_z])
+        cube([2.7, 3.4, 1.6], center = true);
+    color("Black") translate([reset_pos[0] - 0.5, reset_pos[1], zt + reset_z])
+        cube([1.0, 1.7, 0.9], center = true);
 }
 
 /* =================== OUTPUT =================== */
