@@ -8,12 +8,12 @@
 //    * TRAY - the board drops in and rests on a ledge
 //    * LID  - pushes straight down. A solid lip runs along each side,
 //             inside the walls, with small bumps that click into
-//             grooves in the tray. Four sprung beams inside the lid
-//             press the board onto the ledge; they take up PCB and print
-//             tolerances, so the halves always close fully, and keep the
-//             lid under light tension against the catches so it can't
-//             rattle. The catches are angled, so a fingernail in the
-//             pry notch at the back opens the case again.
+//             grooves in the tray. Their sloped tops pull the lid down
+//             hard onto the tray rim, so it can't rattle or give when
+//             the button is pressed. Four sprung beams inside the lid
+//             press the board onto the ledge and take up PCB and print
+//             tolerances. A fingernail in the pry notch at the back
+//             opens the case again.
 //  Features:
 //    * flexure button in the lid over SW1 (switch host / hold to pair)
 //    * light holes over LD1 (USB host) and LD2 (Bluetooth hosts)
@@ -79,15 +79,16 @@ lip_gap     = 0.3;     // room between PCB edge and lip, so the lip can give
 lip_t       = 1.0;     // lip thickness
 lip_fit     = 0.05;    // gap between lip and tray wall (snug)
 lip_end     = 1.0;     // lip starts/stops this far from the pocket ends
-bump        = 0.2;     // interference: raise for a firmer click
+bump        = 0.25;    // how far the bump reaches past the tray wall
 bump_len    = 4.0;
 bump_x      = [5.0, (pcb_l + clr)/2, pcb_l + clr - 5.0];   // bump centres
-snap_slack  = 0.25;    // vertical play between bump and groove roof, so
-                       // sagging overhangs can't stop the bump seating;
-                       // the springs push the lid up to take it up
+// The top of each bump is a 45-degree slope that rests on the groove's
+// top edge while the lip is still pushed outward, so the lip's spring
+// pulls the lid down onto the tray rim: no play, and +-bump/2 of
+// tolerance for print error.
 
 // board hold-down springs: beams fixed at both ends, nub in the middle
-spring_pre  = 0.2 + snap_slack;  // nub reach below the PCB top (preload)
+spring_pre  = 0.2;     // nub reach below the PCB top (preload)
 spring_span = 11.0;    // free length of each beam
 spring_t    = 0.6;     // beam thickness (stiffness goes with its cube)
 spring_w    = 1.4;     // beam width
@@ -240,15 +241,18 @@ module spring() {
         cylinder(d = 1.2, h = spring_lift + spring_pre + eps);
 }
 
-// bump on the outside of a lip: ramp below for push-on, catch above
-// angled so the lid can be pried off again
+// bump on the outside of a lip: ramp below for push-on, 45-degree
+// draw-down catch above (also lets the lid be pried off again)
 module snap_bump(s) {
     mirror([0, s > 0 ? 0 : 1, 0])
         translate([-bump_len/2, 0, 0]) rotate([90, 0, 90]) linear_extrude(bump_len)
+            // P = full reach; the slope meets the groove's top edge
+            // (z = c_hi, y = lip_fit) halfway, with the lip deflected bump/2
+            let(P = lip_fit + bump, zf = c_hi - bump/2)
             polygon([[-eps, lip_z + 0.05],
-                     [lip_fit + bump, c_lo + 0.4],
-                     [lip_fit + bump, c_hi - 0.30 - snap_slack],
-                     [-eps, c_hi - snap_slack]]);
+                     [P, c_lo + 0.4],
+                     [P, zf],
+                     [-eps, zf + P]]);
 }
 
 /* =================== DONGLE (preview only) =================== */
