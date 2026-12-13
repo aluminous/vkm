@@ -258,6 +258,8 @@ async fn session(ctx: &Ctx<'_>, server: &Server<'_>, conn: &GattConnection<'_, '
     let ready: Signal<NoopRawMutex, usize> = Signal::new();
     // Set when this connection starts using the configuration stream.
     let config_open: Signal<NoopRawMutex, ()> = Signal::new();
+    // When this host last asked for or wrote something, in ms since boot.
+    let talked: Cell<Option<u32>> = Cell::new(None);
 
     let kicked = async {
         match known {
@@ -267,10 +269,10 @@ async fn session(ctx: &Ctx<'_>, server: &Server<'_>, conn: &GattConnection<'_, '
     };
     let ended = select(
         select4(
-            events(ctx, server, conn, known, &slot, &ready, &config_open),
+            events(ctx, server, conn, known, &slot, &ready, &config_open, &talked),
             outputs(server, conn, &ready),
             kicked,
-            timing(ctx, raw, &slot),
+            timing(ctx, raw, &slot, &talked),
         ),
         config_output(server, conn, &config_open),
     )
@@ -292,64 +294,65 @@ async fn session(ctx: &Ctx<'_>, server: &Server<'_>, conn: &GattConnection<'_, '
     }
 }
 
-/// How a host link is timed.
-#[derive(Clone, Copy, PartialEq)]
-enum Pace {
-    /// The host is receiving input: listen to it at every turn.
-    Active,
-    /// The host is waiting: the dongle may skip up to 30 turns in a row,
-    /// which leaves the radio to the keyboards and mice. It can still send
-    /// at any turn, so switching to this host stays immediate; only what
-    /// the host sends us (lock LEDs, HID++, console typing) can take up to
-    /// a second to arrive.
-    Idle,
-}
-
-impl Pace {
-    /// Both sets are inside what Apple and Windows accept from accessories.
-    fn params(self) -> RequestedConnParams {
-        let (min_us, max_us, latency) = match self {
-            Pace::Active => (11_250, 15_000, 0),
-            Pace::Idle => (15_000, 30_000, 30),
-        };
-        RequestedConnParams {
-            min_connection_interval: Duration::from_micros(min_us),
-            max_connection_interval: Duration::from_micros(max_us),
-            max_latency: latency,
-            supervision_timeout: Duration::from_secs(5),
-            ..Default::default()
-        }
+/// The link every host is asked for: short turns, and leave to skip up to
+/// 30 of them in a row. Inside what Apple and Windows accept from
+/// accessories.
+fn link_params() -> RequestedConnParams {
+    RequestedConnParams {
+        min_connection_interval: Duration::from_micros(11_250),
+        max_connection_interval: Duration::from_micros(15_000),
+        max_latency: 30,
+        supervision_timeout: Duration::from_secs(5),
+        ..Default::default()
     }
 }
 
-/// Asks the host for the timing that fits what it is being used for.
-async fn timing(ctx: &Ctx<'_>, conn: &Connection<'_, Pool>, slot: &Cell<Option<usize>>) {
-    // A host that has just connected is still reading our services, which
-    // skipped turns would slow down.
-    const SETTLE_TICKS: u32 = 10;
-    // A switch has to last this long before the timing follows it.
-    const STABLE_TICKS: u32 = 3;
-    let mut applied = None;
-    let mut candidate = None;
-    let mut stable = 0;
+/// The controller's "peripheral latency mode": make use of the agreed
+/// latency, or listen at every turn regardless.
+const LATENCY_ENABLE: u8 = 0;
+const LATENCY_DISABLE: u8 = 1;
+
+/// Follows what a host link is being used for.
+///
+/// A host that is waiting should cost the keyboards and mice as little
+/// radio time as possible, so the dongle skips most of its turns on that
+/// link. Skipping is the dongle's own choice from turn to turn: the moment
+/// the host starts receiving input, or asks us something, the dongle just
+/// stops skipping. Nothing has to be agreed with the host at that point,
+/// so a switch takes effect at once.
+async fn timing(ctx: &Ctx<'_>, conn: &Connection<'_, Pool>, slot: &Cell<Option<usize>>, talked: &Cell<Option<u32>>) {
+    // A host that is reading our services or using the configuration
+    // stream gets full attention until it has been quiet this long: with
+    // skipped turns every question it asks would take up to half a second.
+    const TALKING_MS: u32 = 8000;
+    // A host that has just connected is still reading our services.
+    const SETTLE_TICKS: u32 = 50;
+    let mut skipping = None;
+    let mut asked = false;
     let mut connected = 0;
     loop {
-        Timer::after_millis(500).await;
+        Timer::after_millis(100).await;
         let Some(slot) = slot.get() else { continue };
         connected += 1;
-        let wanted = if shared::active_target() == slot as u8 + 1 { Pace::Active } else { Pace::Idle };
-        if candidate != Some(wanted) {
-            candidate = Some(wanted);
-            stable = 0;
+        let now = embassy_time::Instant::now().as_millis() as u32;
+        let talking = talked.get().is_some_and(|at| now.wrapping_sub(at) < TALKING_MS);
+        let skip = !(talking || connected < SETTLE_TICKS || shared::active_target() == slot as u8 + 1);
+        if skipping != Some(skip) {
+            let mode = if skip { LATENCY_ENABLE } else { LATENCY_DISABLE };
+            let cmd = nrf_sdc::vendor::NordicPeripheralLatencyModeSet::new(
+                nrf_sdc::vendor::NordicPeripheralLatencyModeSetParams { handle: conn.handle(), mode },
+            );
+            if ctx.stack.command(cmd).await.is_err() {
+                shared::log(format_args!("host ble{}: could not change link attention", slot + 1));
+            }
+            skipping = Some(skip);
         }
-        stable += 1;
-        if applied == Some(wanted) || connected < SETTLE_TICKS || stable < STABLE_TICKS {
-            continue;
-        }
-        applied = Some(wanted);
-        if let Err(e) = conn.update_connection_params(ctx.stack, &wanted.params()).await {
-            defmt::warn!("host timing request failed: {}", defmt::Debug2Format(&e));
-            shared::log(format_args!("host ble{}: timing request failed", slot + 1));
+        if !asked && connected >= SETTLE_TICKS {
+            asked = true;
+            if let Err(e) = conn.update_connection_params(ctx.stack, &link_params()).await {
+                defmt::warn!("host timing request failed: {}", defmt::Debug2Format(&e));
+                shared::log(format_args!("host ble{}: timing request failed", slot + 1));
+            }
         }
     }
 }
@@ -378,6 +381,7 @@ async fn events(
     slot: &Cell<Option<usize>>,
     ready: &Signal<NoopRawMutex, usize>,
     config_open: &Signal<NoopRawMutex, ()>,
+    talked: &Cell<Option<u32>>,
 ) {
     let raw = conn.raw();
     // Whoever connects while pairing is open may use the configuration stream.
@@ -501,6 +505,7 @@ async fn events(
                 }
             }
             GattConnectionEvent::Gatt { event } => {
+                talked.set(Some(embassy_time::Instant::now().as_millis() as u32));
                 // A known host that is talking to us over an encrypted link
                 // is ready, even if the encryption event was missed.
                 if let (Some(known), None, Ok(level)) = (known, slot.get(), raw.security_level()) {

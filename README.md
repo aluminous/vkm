@@ -249,12 +249,14 @@ reconnection of devices that are away. So the dongle keeps idle links quiet:
 - It only looks for paired keyboards and mice that are away while no input
   has arrived for a second, and stops the moment input resumes. A device
   that wakes up while another is in constant use connects at the next pause.
-- A Bluetooth host that is not receiving input is asked for a 15-30 ms
-  interval with a peripheral latency of 30, which lets the dongle skip most
-  of its turns on that link. It can still send at any turn, so switching to
-  that host stays immediate; what the host sends (lock LEDs, HID++,
-  configuration commands) can take up to a second while it is idle. The active host is asked
-  for 11.25-15 ms with no latency. `status` shows what each host agreed to.
+- Every Bluetooth host is asked for an 11.25-15 ms interval with a
+  peripheral latency of 30, which allows the dongle to skip up to 30 turns in
+  a row on that link. It skips them only for a host that is waiting. For the
+  host that receives input, and for a host that has asked the dongle
+  something in the last few seconds (reading its services, the web
+  configurator), it listens at every turn. That choice is the dongle's own
+  and needs no agreement with the host, so it changes at once when you
+  switch. `status` shows what each host agreed to.
 
 ## Bring-up notes
 
