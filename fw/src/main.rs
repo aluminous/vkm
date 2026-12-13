@@ -96,6 +96,11 @@ async fn main(spawner: Spawner) {
             (0x4000_0400 as *mut u32).write_volatile(reasons);
         }
     }
+    shared::trace(format_args!("--- started, reset reasons {:#x} ---", shared::RESET_REASONS.load(core::sync::atomic::Ordering::Relaxed)));
+    if !cfg!(feature = "bringup") {
+        // A hang ends in a restart instead of a dead dongle.
+        watchdog::start(8);
+    }
     // After a crash during bring-up, come up with USB only and say why.
     let mut report_only = crash::init() && cfg!(feature = "bringup");
     if cfg!(feature = "bringup") {
@@ -301,9 +306,7 @@ mod watchdog {
 }
 
 pub fn feed_watchdog() {
-    if cfg!(feature = "bringup") {
-        watchdog::feed();
-    }
+    watchdog::feed();
 }
 
 #[cortex_m_rt::exception]

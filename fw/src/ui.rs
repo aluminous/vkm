@@ -42,7 +42,9 @@ pub async fn task(button: Input<'static>, mut leds: Leds) -> ! {
     loop {
         ticker.next().await;
         tick = tick.wrapping_add(1);
-        if shared::read_status(|s| s.usb_ready) {
+        // Bring-up builds only feed it while USB works, so that a build
+        // that cannot be reached over USB goes back to the bootloader.
+        if !cfg!(feature = "bringup") || shared::read_status(|s| s.usb_ready) {
             crate::feed_watchdog();
         }
         if cfg!(feature = "bringup") && tick == 15_000 / TICK_MS && !shared::read_status(|s| s.usb_ready) {

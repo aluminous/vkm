@@ -595,7 +595,9 @@ async fn events(
                     });
                 }
                 match event.accept() {
-                    Ok(reply) => reply.send().await,
+                    Ok(reply) => {
+                        reply.send().await;
+                    }
                     Err(e) => defmt::warn!("gatt reply failed: {}", e),
                 }
                 // A write may have switched notifications on or off:

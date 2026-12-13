@@ -674,27 +674,56 @@ pub static RESET_REASONS: AtomicU32 = AtomicU32::new(0);
 
 /// The last few things that happened on host-side connections, kept so
 /// that `status` can show why a connection did not last.
-static TRACE: Mutex<M, RefCell<heapless::String<600>>> = Mutex::new(RefCell::new(heapless::String::new()));
+#[repr(C)]
+struct Trace {
+    magic: u32,
+    len: u32,
+    text: [u8; 900],
+}
+const TRACE_MAGIC: u32 = 0x7EAC_E001;
+// Left alone by start-up code, so it is still there after a restart.
+#[link_section = ".uninit.vkm_trace"]
+static mut TRACE: core::mem::MaybeUninit<Trace> = core::mem::MaybeUninit::uninit();
+
+static TRACE_LOCK: Mutex<M, ()> = Mutex::new(());
 
 pub fn trace(args: fmt::Arguments<'_>) {
     use fmt::Write;
     let mut line: heapless::String<96> = heapless::String::new();
     let _ = write!(line, "{:>7} ", embassy_time::Instant::now().as_millis() as u32 / 100);
     let _ = line.write_fmt(args);
-    TRACE.lock(|t| {
-        let mut t = t.borrow_mut();
-        while t.len() + line.len() + 1 > t.capacity() {
-            let cut = t.find('\n').map_or(t.len(), |i| i + 1);
-            let rest: heapless::String<600> = heapless::String::try_from(&t[cut..]).unwrap_or_default();
-            *t = rest;
+    let _ = line.push('\n');
+    TRACE_LOCK.lock(|_| {
+        // SAFETY: only touched inside critical sections; plain bytes.
+        let t = unsafe { &mut *core::ptr::addr_of_mut!(TRACE).cast::<Trace>() };
+        if t.magic != TRACE_MAGIC || t.len as usize > t.text.len() {
+            t.magic = TRACE_MAGIC;
+            t.len = 0;
         }
-        let _ = t.push_str(&line);
-        let _ = t.push('\n');
+        let mut len = t.len as usize;
+        if len + line.len() > t.text.len() {
+            // Full: keep the newer half.
+            let half = len / 2;
+            t.text.copy_within(half..len, 0);
+            len -= half;
+        }
+        t.text[len..len + line.len()].copy_from_slice(line.as_bytes());
+        t.len = (len + line.len()) as u32;
     });
 }
 
 pub fn read_trace<R>(f: impl FnOnce(&str) -> R) -> R {
-    TRACE.lock(|t| f(&t.borrow()))
+    let mut copy = [0u8; 900];
+    let len = TRACE_LOCK.lock(|_| {
+        // SAFETY: as in `trace`.
+        let t = unsafe { &*core::ptr::addr_of_mut!(TRACE).cast::<Trace>() };
+        if t.magic != TRACE_MAGIC || t.len as usize > t.text.len() {
+            return 0;
+        }
+        copy[..t.len as usize].copy_from_slice(&t.text[..t.len as usize]);
+        t.len as usize
+    });
+    f(core::str::from_utf8(&copy[..len]).unwrap_or("(unreadable)"))
 }
 
 pub fn log(args: fmt::Arguments<'_>) {
