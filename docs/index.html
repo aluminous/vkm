@@ -163,6 +163,7 @@ class BluetoothTransport {
   constructor() {
     this.onLine = () => {};
     this.onClose = () => {};
+    this.onStep = () => {};
     this.pending = "";
     this.queue = Promise.resolve();
     this.decoder = new TextDecoder();
@@ -175,17 +176,25 @@ class BluetoothTransport {
     });
     this.device.addEventListener("gattserverdisconnected", () => this.onClose());
     this.chosen = true;
-    this.step = "connecting";
-    const gatt = await this.device.gatt.connect();
-    this.step = "finding the configuration service";
-    const service = await gatt.getPrimaryService(BluetoothTransport.SERVICE);
-    this.step = "finding its characteristics";
-    this.rx = await service.getCharacteristic(BluetoothTransport.RX);
-    const tx = await service.getCharacteristic(BluetoothTransport.TX);
+    const gatt = await this.during("connecting", this.device.gatt.connect());
+    const service = await this.during("finding the configuration service", gatt.getPrimaryService(BluetoothTransport.SERVICE));
+    this.rx = await this.during("finding its characteristics", service.getCharacteristic(BluetoothTransport.RX));
+    const tx = await this.during("finding its characteristics", service.getCharacteristic(BluetoothTransport.TX));
     tx.addEventListener("characteristicvaluechanged", (e) => this.received(e.target.value));
-    this.step = "subscribing";
-    await tx.startNotifications();
+    await this.during("subscribing", tx.startNotifications());
     this.step = "";
+  }
+
+  // Names the step being waited on, and gives up on it after 30 seconds:
+  // a browser can leave these waiting for ever.
+  during(step, work) {
+    this.step = step;
+    this.onStep(step);
+    let timer;
+    const limit = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("no answer after 30 seconds.")), 30000);
+    });
+    return Promise.race([work, limit]).finally(() => clearTimeout(timer));
   }
 
   received(view) {
@@ -431,6 +440,7 @@ $("connect").onclick = async () => {
   const transport = new BluetoothTransport();
   transport.onLine = onLine;
   transport.onClose = () => setConnected(false);
+  transport.onStep = (step) => { $("state").textContent = "Connecting: " + step + "…"; };
   $("state").textContent = "Connecting…";
   $("problem").hidden = true;
   try {
