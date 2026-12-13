@@ -82,14 +82,17 @@ lip_end     = 1.0;     // lip starts/stops this far from the pocket ends
 bump        = 0.2;     // interference: raise for a firmer click
 bump_len    = 4.0;
 bump_x      = [5.0, (pcb_l + clr)/2, pcb_l + clr - 5.0];   // bump centres
+snap_slack  = 0.25;    // vertical play between bump and groove roof, so
+                       // sagging overhangs can't stop the bump seating;
+                       // the springs push the lid up to take it up
 
 // board hold-down springs: beams fixed at both ends, nub in the middle
-spring_pre  = 0.2;     // how far the nub reaches below the PCB top (preload)
+spring_pre  = 0.2 + snap_slack;  // nub reach below the PCB top (preload)
 spring_span = 11.0;    // free length of each beam
 spring_t    = 0.6;     // beam thickness (stiffness goes with its cube)
 spring_w    = 1.4;     // beam width
 spring_post = 1.2;     // posts that carry the beam ends
-spring_lift = 0.4;     // gap under the beam (room for the board to push up)
+spring_lift = 0.4;     // gap between beam and board
 slit        = 0.5;     // SW1 flexure slot width
 
 // SW1 flexure
@@ -244,8 +247,8 @@ module snap_bump(s) {
         translate([-bump_len/2, 0, 0]) rotate([90, 0, 90]) linear_extrude(bump_len)
             polygon([[-eps, lip_z + 0.05],
                      [lip_fit + bump, c_lo + 0.4],
-                     [lip_fit + bump, c_hi - 0.35],
-                     [-eps, c_hi - 0.05]]);
+                     [lip_fit + bump, c_hi - 0.30 - snap_slack],
+                     [-eps, c_hi - snap_slack]]);
 }
 
 /* =================== DONGLE (preview only) =================== */
