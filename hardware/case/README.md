@@ -13,10 +13,7 @@ A two-part case for the nRF52840 Dongle (PCA10059) that needs no screws. The lid
 - **Reset:** push a straightened paperclip into the hole in the back end. Use this to enter the USB bootloader.
 - **Opening:** put a fingernail in the notch at the back.
 
-The board outline comes from Nordic's PCA10059 Schematic and PCB drawing. Component positions were measured off that drawing and the nRF52840 Dongle User Guide. Nordic doesn't publish two numbers. Measure them on your dongle and set them in the `.scad` before printing:
-
-- `pcb_t`: PCB thickness (default 1.6 mm)
-- `sw1_h`: height of the top of SW1 above the PCB (default 2.5 mm)
+The board outline comes from Nordic's PCA10059 Schematic and PCB drawing. Component positions were measured off that drawing and the nRF52840 Dongle User Guide. Nordic doesn't publish the PCB thickness or the height of SW1. They were measured on a real dongle: the PCB is 2.0 mm (`pcb_t`) and SW1 stands 2.48 mm above it (`sw1_h` = 2.5).
 
 To regenerate the STLs:
 

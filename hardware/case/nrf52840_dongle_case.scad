@@ -24,8 +24,8 @@
 //  Board dimensions are from Nordic's PCA10059 Schematic and PCB drawing
 //  (rev 1.0.0, 2018-06-15) and the nRF52840 Dongle User Guide v1.1.
 //  Component positions were measured off those drawings (+-0.1 mm).
-//  Nordic does not publish PCB thickness or part heights: measure
-//  pcb_t and sw1_h on your dongle before printing.
+//  Nordic does not publish PCB thickness or part heights; pcb_t and
+//  sw1_h were measured on a real dongle (2.0 mm and 2.48 mm).
 //
 //  Coordinates (mm): x = 0 where the full-width board body ends and the
 //  45-degree taper toward the USB plug begins, +x toward the antenna; y = 0 on the board
@@ -42,7 +42,7 @@ part = "assembly";
 /* ---------------- BOARD ---------------- */
 pcb_l       = 30.03;   // full-width body, taper start -> antenna end (Nordic)
 pcb_w       = 15.24;   // body width (Nordic)
-pcb_t       = 1.6;     // PCB thickness - NOT published, measure yours
+pcb_t       = 2.0;     // PCB thickness (measured; Nordic does not publish it)
 tongue_w    = 12.02;   // USB-A tongue width (Nordic)
 tongue_l    = 14.40;   // USB-A tongue length after the taper (Nordic)
 taper       = (pcb_w - tongue_w) / 2;   // 45-degree taper, 1.61 mm
@@ -53,7 +53,7 @@ top_clear   = 3.2;     // space above the PCB for parts
 // side, +y is the edge with the 1.10 ... VDD OUT, VBUS pads and -y the
 // edge with the 0.10 ... 0.13 pads
 sw1_pos     = [19.43, -2.88];  // user button SW1 plunger centre
-sw1_h       = 2.5;             // SW1 top above PCB - NOT published, measure
+sw1_h       = 2.5;             // SW1 top above PCB (measured 2.48)
 led_pos     = [[1.83,  4.07],  // LD1 (green, USB host)
                [1.83, -4.08]]; // LD2 (RGB, Bluetooth hosts)
 reset_pos   = [24.93, -2.83];  // SW2 actuator tip (faces the antenna end)
