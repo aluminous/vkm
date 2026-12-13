@@ -174,10 +174,14 @@ async fn worker<'a>(ctx: &'a Ctx<'a>, server: &Server<'_>, advertising: &Adverti
         match conn {
             Ok(conn) => match conn.with_attribute_server(server) {
                 Ok(conn) => session(ctx, server, &conn).await,
-                Err(e) => defmt::warn!("gatt attach failed: {}", e),
+                Err(e) => {
+                    defmt::warn!("gatt attach failed: {}", e);
+                    shared::trace(format_args!("connection dropped: no room in the GATT server"));
+                }
             },
             Err(e) => {
                 defmt::warn!("advertising failed: {}", defmt::Debug2Format(&e));
+                shared::trace(format_args!("advertising failed: {:?}", e));
                 Timer::after_secs(1).await;
             }
         }
@@ -232,6 +236,12 @@ async fn session(ctx: &Ctx<'_>, server: &Server<'_>, conn: &GattConnection<'_, '
     let raw = conn.raw();
     let known = find_slot(ctx, raw);
     let pairing_open = shared::read_status(|s| s.host_pairing);
+    shared::trace(format_args!(
+        "connected {} known={:?} pairing_open={}",
+        shared::Addr(&raw.peer_address().addr.into_inner()),
+        known,
+        pairing_open
+    ));
     if known.is_none() && !pairing_open {
         // A stranger, and nobody asked for pairing.
         defmt::info!("rejecting unknown host");
@@ -239,7 +249,9 @@ async fn session(ctx: &Ctx<'_>, server: &Server<'_>, conn: &GattConnection<'_, '
         while !matches!(conn.next().await, GattConnectionEvent::Disconnected { .. }) {}
         return;
     }
-    let _ = raw.set_bondable(known.is_none());
+    // A known host may pair afresh while pairing is open: it is how a host
+    // that has forgotten the dongle gets back in.
+    let _ = raw.set_bondable(known.is_none() || pairing_open);
     if let Some(slot) = known {
         ctx.host_kick[slot].reset();
         // Restore the notifications this host had switched on.
@@ -383,6 +395,8 @@ async fn events(
     config_open: &Signal<NoopRawMutex, ()>,
 ) {
     let raw = conn.raw();
+    // Whoever connects while pairing is open may use the configuration stream.
+    let pairing_open = shared::read_status(|s| s.host_pairing);
     let mut editor = LineEditor::new();
     let mut config_line: String<{ vkm_core::console::LINE_MAX }> = String::new();
     loop {
@@ -402,14 +416,37 @@ async fn events(
             }
         };
         match event {
-            GattConnectionEvent::Disconnected { .. } => return,
+            GattConnectionEvent::Disconnected { reason } => {
+                shared::trace(format_args!("disconnected known={:?} reason={:?}", known, reason));
+                return;
+            }
             GattConnectionEvent::Encrypted { .. } => {
+                shared::trace(format_args!("encrypted known={:?}", known));
                 if let Some(known) = known {
                     host_ready(known, slot, ready);
                 }
             }
-            GattConnectionEvent::PairingComplete { bond, .. } => match (known, bond) {
-                (Some(known), _) => host_ready(known, slot, ready),
+            GattConnectionEvent::PairingComplete { bond, .. } => match ({
+                shared::trace(format_args!("pairing complete, bonded={}", bond.is_some()));
+                known
+            }, bond) {
+                (Some(known), Some(bond)) => {
+                    // The host had forgotten us and paired again: keep its new keys.
+                    let record = {
+                        let mut peers = ctx.peers.borrow_mut();
+                        peers.hosts[known].as_mut().map(|r| {
+                            r.bond = bond;
+                            r.cccd = Vec::new();
+                            r.clone()
+                        })
+                    };
+                    if let Some(record) = record {
+                        ctx.store.lock().await.save_peer(Key::Host(known), &record).await;
+                        shared::announce(format_args!("host ble{} paired again", known + 1));
+                    }
+                    host_ready(known, slot, ready);
+                }
+                (Some(known), None) => host_ready(known, slot, ready),
                 (None, Some(bond)) => {
                     let free = ctx.peers.borrow().hosts.iter().position(|r| r.is_none());
                     let free = match free {
@@ -458,6 +495,7 @@ async fn events(
             },
             GattConnectionEvent::PairingFailed(e) => {
                 defmt::warn!("host pairing failed: {}", e);
+                shared::trace(format_args!("pairing failed: {:?}", e));
                 shared::log(format_args!("host pairing failed"));
             }
             GattConnectionEvent::BondLost => {
@@ -515,10 +553,11 @@ async fn events(
                                 msg[..data.len()].copy_from_slice(data);
                                 shared::hidpp_from_host(Origin::Host(slot as u8 + 1), msg);
                             }
-                        } else if handle == server.config.rx.handle && (slot.get().is_some() || known.is_none()) {
+                        } else if handle == server.config.rx.handle && (slot.get().is_some() || pairing_open) {
                             // From a host, or from a stranger who was let
                             // in because pairing is open (see `session`).
                             if !config_open.signaled() {
+                                shared::trace(format_args!("configuration stream opened"));
                                 let mut stale = [0u8; 64];
                                 while CONSOLE_CFG.try_read(&mut stale).is_ok() {}
                                 CONSOLE_CFG_OPEN.store(true, Ordering::Relaxed);

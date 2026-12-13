@@ -142,6 +142,25 @@ fn status(out: &mut Console) {
     hotkey(out);
     hosts(out);
     devices(out);
+    let reasons = shared::RESET_REASONS.load(core::sync::atomic::Ordering::Relaxed);
+    let _ = write!(out, "running for {} s since:", embassy_time::Instant::now().as_secs());
+    if reasons == 0 {
+        let _ = out.write_str(" power on");
+    }
+    for (bit, name) in [(0, "reset button"), (1, "watchdog"), (2, "restart by firmware"), (3, "processor lockup")] {
+        if reasons & (1 << bit) != 0 {
+            let _ = write!(out, " {}", name);
+        }
+    }
+    let _ = write!(out, " (0x{:x})\r\n", reasons);
+    shared::read_trace(|t| {
+        if !t.is_empty() {
+            let _ = out.write_str("recent host-side connections (time in 0.1 s):\r\n");
+            for line in t.lines() {
+                let _ = write!(out, "   {}\r\n", line);
+            }
+        }
+    });
 }
 
 /// Everything `status` shows, as one line of JSON.

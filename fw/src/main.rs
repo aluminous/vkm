@@ -88,6 +88,14 @@ async fn main(spawner: Spawner) {
     // what Nordic's own dongle firmware selects. (Stored in UICR; a no-op
     // if it is already set.)
     config.dcdc.reg0_voltage = Some(embassy_nrf::config::Reg0Voltage::_3V0);
+    // SAFETY: RESETREAS is only read here; the bits are cleared by writing them back.
+    unsafe {
+        let reasons = (0x4000_0400 as *mut u32).read_volatile();
+        shared::RESET_REASONS.store(reasons, core::sync::atomic::Ordering::Relaxed);
+        if !cfg!(feature = "bringup") {
+            (0x4000_0400 as *mut u32).write_volatile(reasons);
+        }
+    }
     // After a crash during bring-up, come up with USB only and say why.
     let mut report_only = crash::init() && cfg!(feature = "bringup");
     if cfg!(feature = "bringup") {

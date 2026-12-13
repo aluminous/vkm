@@ -669,6 +669,34 @@ pub fn event(args: fmt::Arguments<'_>) {
 }
 
 /// Print an event on every console that asked for the live log.
+/// Why the chip last restarted (its RESETREAS register); 0 is power-on.
+pub static RESET_REASONS: AtomicU32 = AtomicU32::new(0);
+
+/// The last few things that happened on host-side connections, kept so
+/// that `status` can show why a connection did not last.
+static TRACE: Mutex<M, RefCell<heapless::String<600>>> = Mutex::new(RefCell::new(heapless::String::new()));
+
+pub fn trace(args: fmt::Arguments<'_>) {
+    use fmt::Write;
+    let mut line: heapless::String<96> = heapless::String::new();
+    let _ = write!(line, "{:>7} ", embassy_time::Instant::now().as_millis() as u32 / 100);
+    let _ = line.write_fmt(args);
+    TRACE.lock(|t| {
+        let mut t = t.borrow_mut();
+        while t.len() + line.len() + 1 > t.capacity() {
+            let cut = t.find('\n').map_or(t.len(), |i| i + 1);
+            let rest: heapless::String<600> = heapless::String::try_from(&t[cut..]).unwrap_or_default();
+            *t = rest;
+        }
+        let _ = t.push_str(&line);
+        let _ = t.push('\n');
+    });
+}
+
+pub fn read_trace<R>(f: impl FnOnce(&str) -> R) -> R {
+    TRACE.lock(|t| f(&t.borrow()))
+}
+
 pub fn log(args: fmt::Arguments<'_>) {
     if LOG_ENABLED.load(Ordering::Relaxed) {
         let mut out = Console::All;
