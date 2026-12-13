@@ -8,9 +8,10 @@
 //    * TRAY - the board drops in and rests on a ledge
 //    * LID  - pushes straight down. A solid lip runs along each side,
 //             inside the walls, with small bumps that click into
-//             grooves in the tray. Pads under the lid press the board
-//             onto the ledge a little harder than it fits, which keeps
-//             the lid under tension against the catches so it can't
+//             grooves in the tray. Four sprung beams inside the lid
+//             press the board onto the ledge; they take up PCB and print
+//             tolerances, so the halves always close fully, and keep the
+//             lid under light tension against the catches so it can't
 //             rattle. The catches are angled, so a fingernail in the
 //             pry notch at the back opens the case again.
 //  Features:
@@ -35,7 +36,8 @@
 //
 //  Print: TRAY floor-down, LID roof-down, 0.2 mm layers, no supports.
 //  PETG flexes more forgivingly than PLA for the snaps and the button.
-//  Set `part` to "assembly", "exploded", "section", "tray", "lid" or
+//  Set `part` to "assembly", "exploded", "section", "section_spring",
+//  "tray", "lid" or
 //  "print" (both parts laid out for printing).
 // =====================================================================
 
@@ -80,7 +82,14 @@ lip_end     = 1.0;     // lip starts/stops this far from the pocket ends
 bump        = 0.2;     // interference: raise for a firmer click
 bump_len    = 4.0;
 bump_x      = [5.0, (pcb_l + clr)/2, pcb_l + clr - 5.0];   // bump centres
-pad_crush   = 0.15;    // how much the lid pads squeeze the board
+
+// board hold-down springs: beams fixed at both ends, nub in the middle
+spring_pre  = 0.2;     // how far the nub reaches below the PCB top (preload)
+spring_span = 11.0;    // free length of each beam
+spring_t    = 0.6;     // beam thickness (stiffness goes with its cube)
+spring_w    = 1.4;     // beam width
+spring_post = 1.2;     // posts that carry the beam ends
+spring_lift = 0.4;     // gap under the beam (room for the board to push up)
 slit        = 0.5;     // SW1 flexure slot width
 
 // SW1 flexure
@@ -92,7 +101,6 @@ nub_gap     = 0.2;
 
 led_d       = 2.2;
 reset_d     = 1.8;     // fits a straightened paperclip
-pad_sz      = [2.0, 1.6];
 
 $fn = 48;
 eps = 0.01;
@@ -111,8 +119,9 @@ lip_z = floor_t + 0.4;               // bottom of the lips
 c_lo  = lip_z + 0.2;
 c_hi  = zt - 0.4;
 
-pads  = [[1.2,  W/2-pad_sz[1]/2], [1.2, -(W/2-pad_sz[1]/2)],
-         [pcb_l-1.2,  W/2-pad_sz[1]/2], [pcb_l-1.2, -(W/2-pad_sz[1]/2)]];
+sp_len = spring_span + 2*spring_post;
+sp_x   = [0.4, L - 0.4 - sp_len];        // start x of the two beams per side
+sp_y   = W/2 - 0.25 - spring_w/2;        // beam centre line, over the PCB edge
 
 function side_y(z) = half_w - side_bulge * pow(2*z/H - 1, 2);
 
@@ -156,8 +165,8 @@ module tray() {
             // grooves the bumps click into
             for (bx = bump_x)
                 translate([bx - bump_len/2 - 0.3,
-                           s > 0 ? ya + lip_t - eps : -(ya + lip_t + lip_fit + bump + 0.1), c_lo])
-                    cube([bump_len + 0.6, lip_fit + bump + 0.1 + eps, c_hi - c_lo]);
+                           s > 0 ? ya + lip_t - eps : -(ya + lip_t + lip_fit + bump + 0.1), lip_z - 0.2])
+                    cube([bump_len + 0.6, lip_fit + bump + 0.1 + eps, c_hi - lip_z + 0.2]);
         }
 
         // pry notch at the back, on the parting line (beside the reset hole)
@@ -180,9 +189,7 @@ module lid() {
                 }
                 box([x0-1, -W/2, zt-eps], [L, W/2, zt + top_clear]);   // parts space
             }
-            for (p = pads)
-                translate([p[0]-pad_sz[0]/2, p[1]-pad_sz[1]/2, zt - pad_crush])
-                    cube([pad_sz[0], pad_sz[1], top_clear + pad_crush + eps]);
+            for (x = sp_x, s = [-1, 1]) translate([x, s*sp_y, 0]) spring();
             // solid lips with their bumps
             for (s = [-1, 1]) {
                 translate([lip_end, s > 0 ? ya : -(ya + lip_t), lip_z])
@@ -215,6 +222,19 @@ module lid() {
             translate([0, 0, end_wall + 1 - 0.8]) cylinder(d1 = reset_d, d2 = reset_d + 1.6, h = 0.8 + eps);
         }
     }
+}
+
+// hold-down spring: beam on two posts hanging from the roof, nub below.
+// Prints as a short bridge with the lid roof-down.
+module spring() {
+    zb0 = zt + spring_lift;                 // beam underside
+    translate([0, -spring_w/2, 0]) {
+        for (dx = [0, sp_len - spring_post])
+            translate([dx, 0, zb0]) cube([spring_post, spring_w, H - roof_t - zb0 + eps]);
+        translate([0, 0, zb0]) cube([sp_len, spring_w, spring_t]);
+    }
+    translate([sp_len/2, 0, zt - spring_pre])
+        cylinder(d = 1.2, h = spring_lift + spring_pre + eps);
 }
 
 // bump on the outside of a lip: ramp below for push-on, catch above
@@ -272,5 +292,11 @@ if (part == "section") {   // cut through a snap, seen from the front
     intersection() {
         union() { color("SteelBlue") tray(); color("LightSkyBlue") lid(); dongle(); }
         box([bump_x[0], -50, -50], [50, 50, 50]);
+    }
+}
+if (part == "section_spring") {   // cut through a hold-down spring nub
+    intersection() {
+        union() { color("SteelBlue") tray(); color("LightSkyBlue") lid(); dongle(); }
+        box([sp_x[0] + sp_len/2, -50, -50], [50, 50, 50]);
     }
 }
