@@ -1,0 +1,9 @@
+[package]
+name = "vkm-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Hardware-independent logic for the vkm keyboard/mouse switch"
+
+[dependencies]
+heapless = "0.9"

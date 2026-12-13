@@ -1,0 +1,182 @@
+//! Button remapping for Logitech devices, over HID++ feature 0x1B04
+//! ("reprogrammable controls"). The device forgets a remap when it is
+//! switched off, so remaps are stored here and sent again on every connect.
+
+use core::fmt::Write;
+use core::sync::atomic::Ordering;
+
+use embassy_time::{with_timeout, Duration};
+use vkm_core::console::{control_name, CONTROL_SWITCH};
+use vkm_core::hidpp::{Message, Origin, CONSOLE_SW_ID};
+use vkm_core::report::HIDPP_LONG_LEN;
+
+use super::Ctx;
+use crate::shared::{self, ButtonOp, Console, HIDPP_REPLY, HIDPP_WAITING};
+use crate::store::{ButtonMaps, Key};
+
+const FEATURE_REPROG_CONTROLS: u16 = 0x1B04;
+
+/// Send one request to the device in `slot` and wait for its answer.
+async fn request(slot: usize, feature: u8, function: u8, params: &[u8]) -> Result<Message, &'static str> {
+    let mut msg: Message = [0; HIDPP_LONG_LEN];
+    msg[0] = slot as u8 + 1;
+    msg[1] = feature;
+    msg[2] = function << 4 | CONSOLE_SW_ID;
+    msg[3..3 + params.len()].copy_from_slice(params);
+    while HIDPP_REPLY.try_receive().is_ok() {}
+    HIDPP_WAITING.store(true, Ordering::Relaxed);
+    let result = if shared::hidpp_from_host(Origin::Console, msg) {
+        let answer = async {
+            loop {
+                let r = HIDPP_REPLY.receive().await;
+                if r[1] == feature && r[2] == msg[2] {
+                    return Ok(r);
+                }
+                // Error: [index, 0xFF, feature, function, code]
+                if r[1] == 0xFF && r[2] == feature && r[3] == msg[2] {
+                    return Err(match r[4] {
+                        2 => "the device refused: it has no such button, or the button cannot act as that",
+                        5 => "the device refused: not allowed",
+                        _ => "the device refused the request",
+                    });
+                }
+            }
+        };
+        with_timeout(Duration::from_secs(1), answer)
+            .await
+            .unwrap_or(Err("the device did not answer"))
+    } else {
+        Err("no connected HID++ device in that slot")
+    };
+    HIDPP_WAITING.store(false, Ordering::Relaxed);
+    result
+}
+
+/// Where the device keeps the remapping feature.
+async fn feature(slot: usize) -> Result<u8, &'static str> {
+    let r = request(slot, 0, 0, &FEATURE_REPROG_CONTROLS.to_be_bytes()).await?;
+    match r[3] {
+        0 => Err("this device cannot remap buttons (no HID++ feature 1B04)"),
+        index => Ok(index),
+    }
+}
+
+async fn remap(slot: usize, feature: u8, cid: u16, target: u16) -> Result<(), &'static str> {
+    let c = cid.to_be_bytes();
+    // Flags: bit 1 says "set diverting", bit 0 is its new value. A
+    // diverted button is reported to us in a message of its own instead
+    // of acting as a button.
+    let params = if target == CONTROL_SWITCH {
+        [c[0], c[1], 0x03, 0, 0]
+    } else {
+        let t = target.to_be_bytes();
+        [c[0], c[1], 0x02, t[0], t[1]]
+    };
+    request(slot, feature, 3, &params).await.map(|_| ())
+}
+
+/// Tell the input path which buttons of this device switch hosts.
+fn watch(slot: usize, feature: u8, maps: &ButtonMaps) {
+    let mut cids = [0u16; 4];
+    let switches = maps.maps.iter().filter(|(_, target)| *target == CONTROL_SWITCH);
+    for (place, (cid, _)) in cids.iter_mut().zip(switches) {
+        *place = *cid;
+    }
+    shared::set_diverted(slot, feature, cids);
+}
+
+fn write_control(out: &mut impl Write, cid: u16) {
+    match control_name(cid) {
+        Some(name) => {
+            let _ = write!(out, "{name}");
+        }
+        None => {
+            let _ = write!(out, "0x{cid:04x}");
+        }
+    }
+}
+
+async fn list(slot: usize) -> Result<(), &'static str> {
+    let feature = feature(slot).await?;
+    let count = request(slot, feature, 0, &[]).await?[3];
+    let mut out = Console::All;
+    let _ = write!(out, "\r\nbuttons of device {}:\r\n", slot + 1);
+    for n in 0..count {
+        let info = request(slot, feature, 1, &[n]).await?;
+        let cid = u16::from_be_bytes([info[3], info[4]]);
+        let (remappable, divertable) = (info[7] & 0x10 != 0, info[7] & 0x20 != 0);
+        let reporting = request(slot, feature, 2, &[info[3], info[4]]).await?;
+        let target = u16::from_be_bytes([reporting[6], reporting[7]]);
+        let _ = write!(out, "  0x{cid:04x}  {:<10}  ", control_name(cid).unwrap_or(""));
+        if reporting[5] & 0x01 != 0 {
+            let _ = out.write_str("switches hosts");
+        } else if target != 0 && target != cid {
+            let _ = out.write_str("acts as ");
+            write_control(&mut out, target);
+        } else {
+            let _ = out.write_str(match (remappable, divertable) {
+                (true, true) => "can act as another button, or switch",
+                (true, false) => "can act as another button",
+                (false, true) => "can switch",
+                (false, false) => "fixed",
+            });
+        }
+        let _ = out.write_str("\r\n");
+    }
+    shared::prompt();
+    Ok(())
+}
+
+async fn map(ctx: &Ctx<'_>, slot: usize, cid: u16, target: u16) -> Result<(), &'static str> {
+    let mut maps = ctx.buttons.borrow()[slot].clone();
+    maps.maps.retain(|(c, _)| *c != cid);
+    if target != cid && maps.maps.push((cid, target)).is_err() {
+        return Err("at most 4 remapped buttons per device - clear one first");
+    }
+    let feature = feature(slot).await?;
+    remap(slot, feature, cid, target).await?;
+    ctx.store.lock().await.save_buttons(Key::Buttons(slot), &maps).await;
+    watch(slot, feature, &maps);
+    ctx.buttons.borrow_mut()[slot] = maps;
+    let mut out = Console::All;
+    let _ = out.write_str("\r\n");
+    write_control(&mut out, cid);
+    if target == cid {
+        let _ = out.write_str(" is itself again\r\n");
+    } else if target == CONTROL_SWITCH {
+        let _ = out.write_str(" now switches hosts (kept across reconnects)\r\n");
+    } else {
+        let _ = out.write_str(" now acts as ");
+        write_control(&mut out, target);
+        let _ = out.write_str(" (kept across reconnects)\r\n");
+    }
+    shared::prompt();
+    Ok(())
+}
+
+/// Send the stored remaps to a device that has just connected.
+async fn apply(ctx: &Ctx<'_>, slot: usize) -> Result<(), &'static str> {
+    let maps = ctx.buttons.borrow()[slot].clone();
+    if maps.maps.is_empty() {
+        return Ok(());
+    }
+    let feature = feature(slot).await?;
+    for (cid, target) in maps.maps.iter() {
+        remap(slot, feature, *cid, *target).await?;
+    }
+    watch(slot, feature, &maps);
+    shared::log(format_args!("device {}: {} button remaps applied", slot + 1, maps.maps.len()));
+    Ok(())
+}
+
+pub async fn run(ctx: &Ctx<'_>, slot: usize, op: ButtonOp) {
+    let result = match op {
+        ButtonOp::List => list(slot).await,
+        ButtonOp::Map { cid, target } => map(ctx, slot, cid, target).await,
+        ButtonOp::Clear { cid } => map(ctx, slot, cid, cid).await,
+        ButtonOp::Apply => apply(ctx, slot).await,
+    };
+    if let Err(e) = result {
+        shared::announce(format_args!("buttons of device {}: {}", slot + 1, e));
+    }
+}

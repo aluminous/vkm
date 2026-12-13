@@ -1,0 +1,183 @@
+//! Bluetooth LE: one stack playing both roles at once.
+//!
+//! * **Central** (`central.rs`): connects to the paired keyboards and mice,
+//!   reads their HID report maps and relays their input reports.
+//! * **Peripheral** (`peripheral.rs`): appears to computers as a HID
+//!   keyboard/mouse, so input can be sent to them.
+//!
+//! Every connection, on both sides, stays up all the time. Switching hosts
+//! only changes where reports are routed, which is why it is instant.
+
+use core::cell::{Cell, RefCell};
+
+use embassy_futures::join::join4;
+use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+use embassy_sync::channel::Channel;
+use embassy_sync::mutex::Mutex;
+use embassy_sync::signal::Signal;
+use embassy_time::Timer;
+use nrf_mpsl::Flash;
+use static_cell::StaticCell;
+use trouble_host::prelude::*;
+use vkm_core::router::Trigger;
+
+use crate::shared::{self, BleCmd, BLE_CMD, MAX_BLE_HOSTS, MAX_DEVICES};
+use crate::store::{ButtonMaps, Key, PeerRecord, Settings, Store};
+
+mod buttons;
+mod central;
+mod peripheral;
+
+pub type Ctrl = nrf_sdc::SoftdeviceController<'static>;
+pub type Pool = DefaultPacketPool;
+
+/// Simultaneous connections: every input device plus every Bluetooth host.
+pub const CONNS: usize = MAX_DEVICES + MAX_BLE_HOSTS;
+const L2CAP_CHANNELS: usize = CONNS * 3;
+const BONDS: usize = CONNS + 1;
+
+#[derive(Default)]
+pub struct Peers {
+    pub devices: [Option<PeerRecord>; MAX_DEVICES],
+    pub hosts: [Option<PeerRecord>; MAX_BLE_HOSTS],
+}
+
+pub struct Ctx<'a> {
+    pub stack: &'a Stack<'static, Ctrl, Pool>,
+    pub store: Mutex<NoopRawMutex, Store>,
+    pub peers: RefCell<Peers>,
+    /// Button remaps to send to each device when it connects.
+    pub buttons: RefCell<[ButtonMaps; MAX_DEVICES]>,
+    /// Input slots that currently have a connection (or a pairing attempt).
+    pub device_busy: [Cell<bool>; MAX_DEVICES],
+    /// Ask a session to drop its connection (the pairing was removed).
+    pub device_kick: [Signal<NoopRawMutex, ()>; MAX_DEVICES],
+    pub host_kick: [Signal<NoopRawMutex, ()>; MAX_BLE_HOSTS],
+    pub central_cmd: Channel<NoopRawMutex, central::Cmd, 4>,
+    pub host_pairing: Signal<NoopRawMutex, ()>,
+}
+
+pub async fn run(controller: Ctrl, flash: Flash<'static>, address: Address) -> ! {
+    static RESOURCES: StaticCell<HostResources<Pool, CONNS, L2CAP_CHANNELS, 1, BONDS>> = StaticCell::new();
+    let stack = trouble_host::new(controller, RESOURCES.init(HostResources::new()))
+        .set_random_address(address)
+        .set_io_capabilities(IoCapabilities::NoInputNoOutput)
+        .build();
+
+    // Restore pairings and settings.
+    let mut store = Store::new(flash);
+    let mut peers = Peers::default();
+    let mut buttons: [ButtonMaps; MAX_DEVICES] = Default::default();
+    for slot in 0..MAX_DEVICES {
+        buttons[slot] = store.buttons(Key::Buttons(slot)).await;
+        if let Some(record) = store.peer(Key::Device(slot)).await {
+            if stack.add_bond_information(record.bond.clone()).is_err() {
+                defmt::warn!("could not restore the pairing of device {}", slot + 1);
+            }
+            shared::with_status(|s| {
+                let d = &mut s.devices[slot];
+                d.paired = true;
+                d.name = record.name.clone();
+                d.addr = record.addr.addr.into_inner();
+            });
+            peers.devices[slot] = Some(record);
+        }
+    }
+    for slot in 0..MAX_BLE_HOSTS {
+        if let Some(record) = store.peer(Key::Host(slot)).await {
+            if stack.add_bond_information(record.bond.clone()).is_err() {
+                defmt::warn!("could not restore the pairing of host {}", slot + 1);
+            }
+            shared::with_status(|s| {
+                s.hosts[slot].paired = true;
+                s.hosts[slot].addr = record.bond.identity.addr.addr.into_inner();
+            });
+            peers.hosts[slot] = Some(record);
+        }
+    }
+    shared::set_trigger(Trigger::from_bytes(store.settings().await.trigger));
+
+    let ctx = Ctx {
+        stack: &stack,
+        store: Mutex::new(store),
+        peers: RefCell::new(peers),
+        buttons: RefCell::new(buttons),
+        device_busy: [const { Cell::new(false) }; MAX_DEVICES],
+        device_kick: [const { Signal::new() }; MAX_DEVICES],
+        host_kick: [const { Signal::new() }; MAX_BLE_HOSTS],
+        central_cmd: Channel::new(),
+        host_pairing: Signal::new(),
+    };
+
+    let mut runner = stack.runner();
+    let handler = central::ScanHandler;
+    let host = async {
+        loop {
+            if let Err(e) = runner.run_with_handler(&handler).await {
+                defmt::error!("ble host stopped: {}", defmt::Debug2Format(&e));
+                Timer::after_millis(100).await;
+            }
+        }
+    };
+
+    join4(
+        host,
+        central::run(&ctx, stack.central()),
+        peripheral::run(&ctx, stack.peripheral()),
+        control(&ctx),
+    )
+    .await
+    .0
+}
+
+/// Handles requests from the console and the button.
+async fn control(ctx: &Ctx<'_>) -> ! {
+    loop {
+        match BLE_CMD.receive().await {
+            BleCmd::Scan { seconds } => ctx.central_cmd.send(central::Cmd::Scan { seconds }).await,
+            BleCmd::PairDevice { entry } => ctx.central_cmd.send(central::Cmd::Pair { entry }).await,
+            BleCmd::ForgetDevice { slot } => {
+                let slot = slot as usize;
+                let record = ctx.peers.borrow_mut().devices[slot].take();
+                match record {
+                    Some(record) => {
+                        let _ = ctx.stack.remove_bond_information(record.bond.identity);
+                        ctx.store.lock().await.remove(Key::Device(slot)).await;
+                        ctx.store.lock().await.remove(Key::Buttons(slot)).await;
+                        ctx.buttons.borrow_mut()[slot] = ButtonMaps::default();
+                        shared::with_status(|s| s.devices[slot] = Default::default());
+                        ctx.device_kick[slot].signal(());
+                        ctx.central_cmd.send(central::Cmd::Refresh).await;
+                        shared::announce(format_args!("device {} forgotten", slot + 1));
+                    }
+                    None => shared::announce(format_args!("device slot {} is empty", slot + 1)),
+                }
+            }
+            BleCmd::ForgetHost { slot } => {
+                let slot = slot as usize;
+                let record = ctx.peers.borrow_mut().hosts[slot].take();
+                match record {
+                    Some(record) => {
+                        let _ = ctx.stack.remove_bond_information(record.bond.identity);
+                        ctx.store.lock().await.remove(Key::Host(slot)).await;
+                        shared::with_status(|s| s.hosts[slot] = Default::default());
+                        ctx.host_kick[slot].signal(());
+                        shared::announce(format_args!(
+                            "host {} forgotten - also remove \"vkm\" from that computer's Bluetooth settings",
+                            slot + 1
+                        ));
+                    }
+                    None => shared::announce(format_args!("host slot {} is empty", slot + 1)),
+                }
+            }
+            BleCmd::HostPairing => ctx.host_pairing.signal(()),
+            BleCmd::Button { slot, op } => buttons::run(ctx, slot as usize, op).await,
+            BleCmd::SaveSettings => {
+                let settings = Settings {
+                    trigger: shared::trigger().map(|t| t.to_bytes()).unwrap_or_default(),
+                };
+                ctx.store.lock().await.save_settings(&settings).await;
+            }
+        }
+    }
+}

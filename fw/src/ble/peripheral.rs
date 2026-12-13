@@ -1,0 +1,560 @@
+//! Peripheral role: vkm as a Bluetooth LE keyboard/mouse for computers.
+//!
+//! Each Bluetooth host gets its own long-lived connection. The GATT
+//! database mirrors the USB side: keyboard, mouse, consumer control and
+//! HID++ reports, plus a serial-style service that carries the console.
+
+use core::cell::Cell;
+use core::sync::atomic::Ordering;
+
+use embassy_futures::join::{join, join_array};
+use embassy_futures::select::{select, select5, Either, Either5};
+use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+use embassy_sync::mutex::Mutex;
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Timer};
+use heapless::Vec;
+use trouble_host::prelude::*;
+use vkm_core::console::{LineEditor, SwitchTo};
+use vkm_core::hidpp::{Message, Origin};
+use vkm_core::report::{Out, BLE_REPORT_MAP, BLE_REPORT_MAP_LEN, HIDPP_LONG_LEN};
+
+use super::{Ctrl, Ctx, Pool};
+use crate::console;
+use crate::shared::{self, Console, BLE_OUT, CONSOLE_BLE, CONSOLE_BLE_OPEN, HIDPP_TO_BLE, MAX_BLE_HOSTS};
+use crate::store::{Key, PeerRecord, CCCD_MAX};
+
+/// Name computers see when pairing.
+const NAME: &str = "vkm";
+/// How long `host pair` keeps the door open.
+const PAIRING_WINDOW_SECS: u64 = 120;
+/// Console bytes per notification; fits the smallest ATT MTU.
+const CONSOLE_CHUNK: usize = 20;
+
+#[gatt_server]
+struct Server {
+    hid: HidService,
+    // Hosts read these two; the firmware never touches them again.
+    _battery: BatteryService,
+    _device_info: DeviceInfoService,
+    console: ConsoleService,
+}
+
+#[gatt_service(uuid = service::HUMAN_INTERFACE_DEVICE)]
+struct HidService {
+    /// bcdHID 1.11, no country code, remote wake + normally connectable.
+    #[characteristic(uuid = "2a4a", read, value = [0x11, 0x01, 0x00, 0x03])]
+    info: [u8; 4],
+    #[characteristic(uuid = "2a4b", read, value = BLE_REPORT_MAP, permissions(encrypted))]
+    report_map: [u8; BLE_REPORT_MAP_LEN],
+    #[characteristic(uuid = "2a4c", write_without_response)]
+    control_point: u8,
+    /// 1 = report protocol.
+    #[characteristic(uuid = "2a4e", read, write_without_response, value = 1)]
+    protocol_mode: u8,
+
+    // Report reference descriptors are [report ID, 1 = input / 2 = output].
+    #[descriptor(uuid = "2908", read, value = [1, 1])]
+    #[characteristic(uuid = "2a4d", read, notify, permissions(encrypted))]
+    keyboard: [u8; 8],
+    #[descriptor(uuid = "2908", read, value = [1, 2])]
+    #[characteristic(uuid = "2a4d", read, write, write_without_response, permissions(encrypted))]
+    keyboard_leds: [u8; 1],
+    #[descriptor(uuid = "2908", read, value = [2, 1])]
+    #[characteristic(uuid = "2a4d", read, notify, permissions(encrypted))]
+    mouse: [u8; 7],
+    #[descriptor(uuid = "2908", read, value = [3, 1])]
+    #[characteristic(uuid = "2a4d", read, notify, permissions(encrypted))]
+    consumer: [u8; 4],
+    #[descriptor(uuid = "2908", read, value = [0x11, 1])]
+    #[characteristic(uuid = "2a4d", read, notify, permissions(encrypted))]
+    hidpp_in: [u8; 19],
+    #[descriptor(uuid = "2908", read, value = [0x11, 2])]
+    #[characteristic(uuid = "2a4d", read, write, write_without_response, permissions(encrypted))]
+    hidpp_out: [u8; 19],
+}
+
+#[gatt_service(uuid = service::BATTERY)]
+struct BatteryService {
+    #[characteristic(uuid = characteristic::BATTERY_LEVEL, read, notify, value = 100)]
+    level: u8,
+}
+
+#[gatt_service(uuid = service::DEVICE_INFORMATION)]
+struct DeviceInfoService {
+    /// PnP ID: vendor ID source 2 (USB-IF), VID 0x1209, PID 0x0001, version 0.1.0.
+    #[characteristic(uuid = "2a50", read, value = [0x02, 0x09, 0x12, 0x01, 0x00, 0x10, 0x00])]
+    pnp_id: [u8; 7],
+}
+
+/// The console, using the UUIDs of the widely supported "Nordic UART
+/// Service" so that ordinary BLE terminal apps can talk to it.
+#[gatt_service(uuid = "6e400001-b5a3-f393-e0a9-e50e24dcca9e")]
+struct ConsoleService {
+    #[characteristic(uuid = "6e400002-b5a3-f393-e0a9-e50e24dcca9e", write, write_without_response, permissions(encrypted))]
+    rx: Vec<u8, 64>,
+    #[characteristic(uuid = "6e400003-b5a3-f393-e0a9-e50e24dcca9e", notify, permissions(encrypted))]
+    tx: Vec<u8, CONSOLE_CHUNK>,
+}
+
+type Advertising<'a> = Mutex<NoopRawMutex, Peripheral<'a, Ctrl, Pool>>;
+
+pub async fn run<'a>(ctx: &'a Ctx<'a>, peripheral: Peripheral<'a, Ctrl, Pool>) -> ! {
+    let server = match Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
+        name: NAME,
+        appearance: &appearance::human_interface_device::GENERIC_HUMAN_INTERFACE_DEVICE,
+    })) {
+        Ok(server) => server,
+        Err(e) => defmt::panic!("GATT server: {}", e),
+    };
+    let advertising: Advertising<'a> = Mutex::new(peripheral);
+    // One worker per host slot, so that many hosts can be connected at once.
+    let workers = [(); MAX_BLE_HOSTS].map(|()| worker(ctx, &server, &advertising));
+    join(join_array(workers), pairing_window(ctx)).await.1
+}
+
+/// `host pair` opens the door to new hosts for a while.
+async fn pairing_window(ctx: &Ctx<'_>) -> ! {
+    loop {
+        ctx.host_pairing.wait().await;
+        shared::with_status(|s| s.host_pairing = true);
+        loop {
+            match select(Timer::after_secs(PAIRING_WINDOW_SECS), ctx.host_pairing.wait()).await {
+                Either::First(()) => break,
+                Either::Second(()) => continue, // asked again: start over
+            }
+        }
+        shared::with_status(|s| s.host_pairing = false);
+        shared::log(format_args!("host pairing closed"));
+    }
+}
+
+async fn worker<'a>(ctx: &'a Ctx<'a>, server: &Server<'_>, advertising: &Advertising<'a>) -> ! {
+    loop {
+        // Holding the lock while advertising means one worker advertises
+        // and the others wait their turn.
+        // Advertising takes radio time away from the keyboards and mice,
+        // enough to make a pointer stutter, so only do it while a host is
+        // expected: one is paired but away, or pairing is open.
+        while !advertising_needed() {
+            Timer::after_millis(500).await;
+        }
+        let conn = {
+            let mut peripheral = advertising.lock().await;
+            let unneeded = async {
+                while advertising_needed() {
+                    Timer::after_millis(500).await;
+                }
+            };
+            match select(advertise(&mut peripheral), unneeded).await {
+                Either::First(conn) => conn,
+                Either::Second(()) => continue,
+            }
+        };
+        match conn {
+            Ok(conn) => match conn.with_attribute_server(server) {
+                Ok(conn) => session(ctx, server, &conn).await,
+                Err(e) => defmt::warn!("gatt attach failed: {}", e),
+            },
+            Err(e) => {
+                defmt::warn!("advertising failed: {}", defmt::Debug2Format(&e));
+                Timer::after_secs(1).await;
+            }
+        }
+    }
+}
+
+fn advertising_needed() -> bool {
+    shared::read_status(|s| s.host_pairing || s.hosts.iter().any(|h| h.paired && !h.connected))
+}
+
+async fn advertise<'a>(
+    peripheral: &mut Peripheral<'a, Ctrl, Pool>,
+) -> Result<Connection<'a, Pool>, BleHostError<nrf_sdc::Error>> {
+    let mut data = [0u8; 31];
+    let len = AdStructure::encode_slice(
+        &[
+            AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
+            AdStructure::CompleteServiceUuids16(&[service::HUMAN_INTERFACE_DEVICE.to_le_bytes()]),
+            // Appearance: generic HID (0x03C0)
+            AdStructure::Unknown { ty: 0x19, data: &[0xC0, 0x03] },
+            AdStructure::CompleteLocalName(NAME.as_bytes()),
+        ],
+        &mut data,
+    )?;
+    let advertiser = peripheral
+        .advertise(
+            &Default::default(),
+            Advertisement::ConnectableScannableUndirected {
+                adv_data: &data[..len],
+                scan_data: &[],
+            },
+        )
+        .await?;
+    Ok(advertiser.accept().await?)
+}
+
+/// Which host slot a connection belongs to, by its bonded identity.
+fn find_slot(ctx: &Ctx<'_>, conn: &Connection<'_, Pool>) -> Option<usize> {
+    let identity = conn.peer_identity();
+    let peers = ctx.peers.borrow();
+    peers
+        .hosts
+        .iter()
+        .position(|r| r.as_ref().is_some_and(|r| r.bond.identity.match_identity(&identity)))
+}
+
+async fn session(ctx: &Ctx<'_>, server: &Server<'_>, conn: &GattConnection<'_, '_, Pool>) {
+    let raw = conn.raw();
+    let known = find_slot(ctx, raw);
+    let pairing_open = shared::read_status(|s| s.host_pairing);
+    if known.is_none() && !pairing_open {
+        // A stranger, and nobody asked for pairing.
+        defmt::info!("rejecting unknown host");
+        raw.disconnect();
+        while !matches!(conn.next().await, GattConnectionEvent::Disconnected { .. }) {}
+        return;
+    }
+    let _ = raw.set_bondable(known.is_none());
+    if let Some(slot) = known {
+        ctx.host_kick[slot].reset();
+        // Restore the notifications this host had switched on.
+        let saved = ctx.peers.borrow().hosts[slot].as_ref().map(|r| r.cccd.clone());
+        if let Some(view) = saved.as_ref().and_then(|raw| ClientAttTableView::try_from_raw(raw).ok()) {
+            server.set_client_att_table(raw, &view);
+        }
+    }
+
+    // Set once the link is encrypted and the host has a slot.
+    let slot: Cell<Option<usize>> = Cell::new(None);
+    let ready: Signal<NoopRawMutex, usize> = Signal::new();
+    // Set when this host starts using the console.
+    let console_open: Signal<NoopRawMutex, ()> = Signal::new();
+
+    let kicked = async {
+        match known {
+            Some(slot) => ctx.host_kick[slot].wait().await,
+            None => core::future::pending().await,
+        }
+    };
+    let ended = select5(
+        events(ctx, server, conn, known, &slot, &ready, &console_open),
+        outputs(server, conn, &ready),
+        console_output(server, conn, &console_open),
+        kicked,
+        timing(ctx, raw, &slot),
+    )
+    .await;
+    if let Either5::Fourth(()) = ended {
+        raw.disconnect();
+    }
+
+    if console_open.signaled() {
+        CONSOLE_BLE_OPEN.store(false, Ordering::Relaxed);
+    }
+    if let Some(slot) = slot.get() {
+        shared::with_status(|s| {
+            s.hosts[slot].connected = false;
+            (s.hosts[slot].interval_us, s.hosts[slot].latency) = (0, 0);
+        });
+        shared::target_lost(slot as u8 + 1);
+        shared::log(format_args!("host ble{} disconnected", slot + 1));
+    }
+}
+
+/// How a host link is timed.
+#[derive(Clone, Copy, PartialEq)]
+enum Pace {
+    /// The host is receiving input: listen to it at every turn.
+    Active,
+    /// The host is waiting: the dongle may skip up to 30 turns in a row,
+    /// which leaves the radio to the keyboards and mice. It can still send
+    /// at any turn, so switching to this host stays immediate; only what
+    /// the host sends us (lock LEDs, HID++, console typing) can take up to
+    /// a second to arrive.
+    Idle,
+}
+
+impl Pace {
+    /// Both sets are inside what Apple and Windows accept from accessories.
+    fn params(self) -> RequestedConnParams {
+        let (min_us, max_us, latency) = match self {
+            Pace::Active => (11_250, 15_000, 0),
+            Pace::Idle => (15_000, 30_000, 30),
+        };
+        RequestedConnParams {
+            min_connection_interval: Duration::from_micros(min_us),
+            max_connection_interval: Duration::from_micros(max_us),
+            max_latency: latency,
+            supervision_timeout: Duration::from_secs(5),
+            ..Default::default()
+        }
+    }
+}
+
+/// Asks the host for the timing that fits what it is being used for.
+async fn timing(ctx: &Ctx<'_>, conn: &Connection<'_, Pool>, slot: &Cell<Option<usize>>) {
+    // A host that has just connected is still reading our services, which
+    // skipped turns would slow down.
+    const SETTLE_TICKS: u32 = 10;
+    // A switch has to last this long before the timing follows it.
+    const STABLE_TICKS: u32 = 3;
+    let mut applied = None;
+    let mut candidate = None;
+    let mut stable = 0;
+    let mut connected = 0;
+    loop {
+        Timer::after_millis(500).await;
+        let Some(slot) = slot.get() else { continue };
+        connected += 1;
+        let wanted = if shared::active_target() == slot as u8 + 1 { Pace::Active } else { Pace::Idle };
+        if candidate != Some(wanted) {
+            candidate = Some(wanted);
+            stable = 0;
+        }
+        stable += 1;
+        if applied == Some(wanted) || connected < SETTLE_TICKS || stable < STABLE_TICKS {
+            continue;
+        }
+        applied = Some(wanted);
+        if let Err(e) = conn.update_connection_params(ctx.stack, &wanted.params()).await {
+            defmt::warn!("host timing request failed: {}", defmt::Debug2Format(&e));
+            shared::log(format_args!("host ble{}: timing request failed", slot + 1));
+        }
+    }
+}
+
+/// The host is encrypted and identified: start sending it input.
+fn host_ready(slot: usize, current: &Cell<Option<usize>>, ready: &Signal<NoopRawMutex, usize>) {
+    if current.replace(Some(slot)).is_some() {
+        return;
+    }
+    while BLE_OUT[slot].try_receive().is_ok() {}
+    while HIDPP_TO_BLE[slot].try_receive().is_ok() {}
+    shared::with_status(|s| s.hosts[slot].connected = true);
+    ready.signal(slot);
+    shared::log(format_args!("host ble{} connected", slot + 1));
+    // If nothing else is listening, this host gets the input.
+    if !shared::target_ready(shared::active_target()) {
+        let _ = shared::switch(SwitchTo::Ble(slot as u8));
+    }
+}
+
+async fn events(
+    ctx: &Ctx<'_>,
+    server: &Server<'_>,
+    conn: &GattConnection<'_, '_, Pool>,
+    known: Option<usize>,
+    slot: &Cell<Option<usize>>,
+    ready: &Signal<NoopRawMutex, usize>,
+    console_open: &Signal<NoopRawMutex, ()>,
+) {
+    let raw = conn.raw();
+    let mut editor = LineEditor::new();
+    loop {
+        // Only the host that has the console open listens for redraws.
+        let redraw = async {
+            if console_open.signaled() {
+                shared::REDRAW_BLE.wait().await
+            } else {
+                core::future::pending().await
+            }
+        };
+        let event = match select(conn.next(), redraw).await {
+            Either::First(event) => event,
+            Either::Second(()) => {
+                editor.redraw(&mut Console::Ble);
+                continue;
+            }
+        };
+        match event {
+            GattConnectionEvent::Disconnected { .. } => return,
+            GattConnectionEvent::Encrypted { .. } => {
+                if let Some(known) = known {
+                    host_ready(known, slot, ready);
+                }
+            }
+            GattConnectionEvent::PairingComplete { bond, .. } => match (known, bond) {
+                (Some(known), _) => host_ready(known, slot, ready),
+                (None, Some(bond)) => {
+                    let free = ctx.peers.borrow().hosts.iter().position(|r| r.is_none());
+                    let Some(free) = free else {
+                        shared::announce(format_args!("both Bluetooth host slots are in use - 'host forget <slot>' first"));
+                        let _ = ctx.stack.remove_bond_information(bond.identity);
+                        raw.disconnect();
+                        continue;
+                    };
+                    let record = PeerRecord {
+                        addr: raw.peer_address(),
+                        name: Default::default(),
+                        cccd: Vec::new(),
+                        bond,
+                    };
+                    ctx.store.lock().await.save_peer(Key::Host(free), &record).await;
+                    shared::with_status(|s| {
+                        s.hosts[free].paired = true;
+                        s.hosts[free].addr = record.bond.identity.addr.addr.into_inner();
+                    });
+                    ctx.peers.borrow_mut().hosts[free] = Some(record);
+                    ctx.host_kick[free].reset();
+                    shared::announce(format_args!("paired a new host as ble{}", free + 1));
+                    host_ready(free, slot, ready);
+                }
+                (None, None) => {
+                    // Encrypted but not bonded: it would have to pair again
+                    // on every connection, so it is not treated as a host.
+                    shared::announce(format_args!("a host paired without bonding - ignored"));
+                    raw.disconnect();
+                }
+            },
+            GattConnectionEvent::PairingFailed(e) => {
+                defmt::warn!("host pairing failed: {}", e);
+                shared::log(format_args!("host pairing failed"));
+            }
+            GattConnectionEvent::BondLost => {
+                if let Some(known) = known {
+                    shared::announce(format_args!(
+                        "host ble{} no longer has our pairing: 'host forget {}' and pair it again",
+                        known + 1,
+                        known + 1
+                    ));
+                }
+            }
+            GattConnectionEvent::PassKeyDisplay(key) => {
+                shared::announce(format_args!("pairing passkey: {}", key));
+            }
+            GattConnectionEvent::PassKeyConfirm(_) => {
+                let _ = conn.pass_key_confirm();
+            }
+            GattConnectionEvent::RequestConnectionParams(request) => {
+                let _ = request.accept(None, ctx.stack).await;
+            }
+            GattConnectionEvent::ConnectionParamsUpdated { conn_interval, peripheral_latency, .. } => {
+                if let Some(slot) = slot.get() {
+                    shared::with_status(|s| {
+                        s.hosts[slot].interval_us = conn_interval.as_micros() as u32;
+                        s.hosts[slot].latency = peripheral_latency;
+                    });
+                    shared::log(format_args!(
+                        "host ble{}: interval {} us, latency {}",
+                        slot + 1,
+                        conn_interval.as_micros(),
+                        peripheral_latency
+                    ));
+                }
+            }
+            GattConnectionEvent::Gatt { event } => {
+                // A known host that is talking to us over an encrypted link
+                // is ready, even if the encryption event was missed.
+                if let (Some(known), None, Ok(level)) = (known, slot.get(), raw.security_level()) {
+                    if level.encrypted() {
+                        host_ready(known, slot, ready);
+                    }
+                }
+                let mut wrote = false;
+                if let GattEvent::Write(write) = &event {
+                    wrote = true;
+                    let handle = write.handle();
+                    write.with_data(|_, data| {
+                        if handle == server.hid.keyboard_leds.handle {
+                            if let (Some(slot), Some(leds)) = (slot.get(), data.first()) {
+                                shared::host_leds(slot as u8 + 1, *leds);
+                            }
+                        } else if handle == server.hid.hidpp_out.handle {
+                            if let (Some(slot), true) = (slot.get(), data.len() <= HIDPP_LONG_LEN) {
+                                let mut msg: Message = [0; HIDPP_LONG_LEN];
+                                msg[..data.len()].copy_from_slice(data);
+                                shared::hidpp_from_host(Origin::Host(slot as u8 + 1), msg);
+                            }
+                        } else if handle == server.console.rx.handle && slot.get().is_some() {
+                            let mut out = Console::Ble;
+                            if !console_open.signaled() {
+                                CONSOLE_BLE_OPEN.store(true, Ordering::Relaxed);
+                                console_open.signal(());
+                                console::banner(&mut out);
+                                editor.redraw(&mut out);
+                            }
+                            for byte in data {
+                                if let Some(line) = editor.feed(*byte, &mut out) {
+                                    console::execute(out, &line);
+                                    editor.redraw(&mut out);
+                                }
+                            }
+                        }
+                    });
+                }
+                match event.accept() {
+                    Ok(reply) => reply.send().await,
+                    Err(e) => defmt::warn!("gatt reply failed: {}", e),
+                }
+                // A write may have switched notifications on or off:
+                // remember that for the next time this host connects.
+                if let (true, Some(slot)) = (wrote, slot.get()) {
+                    save_subscriptions(ctx, server, raw, slot).await;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn save_subscriptions(ctx: &Ctx<'_>, server: &Server<'_>, conn: &Connection<'_, Pool>, slot: usize) {
+    let Some(table) = server.get_client_att_table(conn) else {
+        return;
+    };
+    let Ok(now) = Vec::<u8, CCCD_MAX>::from_slice(table.raw()) else {
+        return;
+    };
+    let changed = {
+        let mut peers = ctx.peers.borrow_mut();
+        match peers.hosts[slot].as_mut() {
+            Some(record) if record.cccd != now => {
+                record.cccd = now;
+                Some(record.clone())
+            }
+            _ => None,
+        }
+    };
+    if let Some(record) = changed {
+        ctx.store.lock().await.save_peer(Key::Host(slot), &record).await;
+    }
+}
+
+/// Sends input reports and HID++ messages to this host.
+async fn outputs(server: &Server<'_>, conn: &GattConnection<'_, '_, Pool>, ready: &Signal<NoopRawMutex, usize>) {
+    let slot = ready.wait().await;
+    let hid = &server.hid;
+    loop {
+        // A failed notification means the link is going down; `events`
+        // will see the disconnect.
+        match select(BLE_OUT[slot].receive(), HIDPP_TO_BLE[slot].receive()).await {
+            Either::First(Out::Keyboard(k)) => {
+                let _ = hid.keyboard.notify(conn, &k.to_bytes(), true).await;
+            }
+            Either::First(Out::Mouse(m)) => {
+                let _ = hid.mouse.notify(conn, &m.to_bytes(), true).await;
+            }
+            Either::First(Out::Consumer(c)) => {
+                let _ = hid.consumer.notify(conn, &c.to_bytes(), true).await;
+            }
+            Either::Second(msg) => {
+                let _ = hid.hidpp_in.notify(conn, &msg, true).await;
+            }
+        }
+    }
+}
+
+/// Sends console output to the host that has opened the console.
+async fn console_output(server: &Server<'_>, conn: &GattConnection<'_, '_, Pool>, open: &Signal<NoopRawMutex, ()>) {
+    // Wait without consuming the signal: it also marks the console as open.
+    while !open.signaled() {
+        Timer::after_millis(200).await;
+    }
+    let mut buf = [0u8; CONSOLE_CHUNK];
+    loop {
+        let n = CONSOLE_BLE.read(&mut buf).await;
+        if let Ok(chunk) = Vec::<u8, CONSOLE_CHUNK>::from_slice(&buf[..n]) {
+            let _ = server.console.tx.notify(conn, &chunk, false).await;
+        }
+    }
+}

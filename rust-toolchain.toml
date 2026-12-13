@@ -1,0 +1,5 @@
+# The Embassy and TrouBLE revisions this project is pinned to need Rust 1.100.
+[toolchain]
+channel = "1.100"
+components = ["rustfmt", "clippy", "llvm-tools"]
+targets = ["thumbv7em-none-eabihf"]

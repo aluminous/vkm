@@ -1,0 +1,93 @@
+[package]
+name = "vkm-fw"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "vkm firmware for the nRF52840 Dongle (PCA10059)"
+
+[features]
+default = []
+# Link behind Nordic's open USB bootloader (application starts at 0x1000)
+# instead of at the start of flash, for flashing over USB with `nrfdfu`.
+# The default build is flashed with a debug probe. Interrupts go straight to
+# the application's vector table rather than being forwarded by the MBR.
+bootloader = ["cortex-m-rt/set-vtor"]
+# Bring-up aid for working without a debug probe: return to the bootloader
+# when USB is not up 15 seconds after boot, and after a crash come up with
+# USB only, printing the crash message on the console.
+bringup = ["bootloader"]
+# Diagnostic: start USB, button and LEDs but not Bluetooth.
+usb-only = []
+
+[dependencies]
+vkm-core = { path = "../core" }
+
+embassy-executor = { version = "0.10", default-features = false, features = ["platform-cortex-m", "executor-thread", "defmt"] }
+embassy-time = { version = "0.5", default-features = false, features = ["defmt", "defmt-timestamp-uptime"] }
+embassy-nrf = { version = "0.11", default-features = false, features = ["defmt", "nrf52840", "time-driver-rtc1", "unstable-pac", "rt"] }
+embassy-futures = "0.1.1"
+embassy-sync = { version = "0.8", features = ["defmt"] }
+embassy-usb = { version = "0.6", features = ["defmt", "max-interface-count-6", "max-handler-count-8"] }
+
+nrf-sdc = { version = "0.4", default-features = false, features = ["defmt", "nrf52840", "peripheral", "central"] }
+nrf-mpsl = { version = "0.4", default-features = false, features = ["defmt", "nrf52840", "critical-section-impl"] }
+bt-hci = { version = "0.11", default-features = false, features = ["defmt"] }
+trouble-host = { git = "https://github.com/embassy-rs/trouble.git", rev = "7bc1aea52117a454bf70919fd6281227357fc1f5", default-features = false, features = [
+    "defmt",
+    "derive",
+    "gatt",
+    "peripheral",
+    "central",
+    "scan",
+    "security",
+    "legacy-pairing",
+    "serde",
+    "default-packet-pool",
+    "default-packet-pool-size-32",
+    "default-packet-pool-mtu-251",
+    "gatt-client-notification-queue-size-16",
+    "connection-event-queue-size-8",
+] }
+embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c" }
+embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", features = [
+    "embassy-crypto-aes128-ecb",
+    "embassy-crypto-aes128-cmac",
+    "embassy-crypto-p256-ecdh",
+] }
+rand_chacha = { version = "0.3", default-features = false }
+
+embedded-storage-async = "0.4.1"
+sequential-storage = { version = "7.1.0", features = ["postcard"] }
+serde = { version = "1.0.228", default-features = false, features = ["derive"] }
+heapless = { version = "0.9", features = ["serde"] }
+static_cell = "2"
+
+defmt = "1.0"
+defmt-rtt = "1.0"
+cortex-m = { version = "0.7.6" }
+cortex-m-rt = "0.7.0"
+
+[profile.release]
+debug = 2
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+
+[profile.dev]
+opt-level = "s"
+
+[patch.crates-io]
+embassy-embedded-hal = { git = "https://github.com/embassy-rs/embassy.git", rev = "6c336dce4a3b693f58a768378b6b860ffb25869d" }
+embassy-executor = { git = "https://github.com/embassy-rs/embassy.git", rev = "6c336dce4a3b693f58a768378b6b860ffb25869d" }
+embassy-futures = { git = "https://github.com/embassy-rs/embassy.git", rev = "6c336dce4a3b693f58a768378b6b860ffb25869d" }
+embassy-nrf = { git = "https://github.com/embassy-rs/embassy.git", rev = "6c336dce4a3b693f58a768378b6b860ffb25869d" }
+embassy-sync = { git = "https://github.com/embassy-rs/embassy.git", rev = "6c336dce4a3b693f58a768378b6b860ffb25869d" }
+embassy-time = { git = "https://github.com/embassy-rs/embassy.git", rev = "6c336dce4a3b693f58a768378b6b860ffb25869d" }
+embassy-time-driver = { git = "https://github.com/embassy-rs/embassy.git", rev = "6c336dce4a3b693f58a768378b6b860ffb25869d" }
+embassy-time-queue-utils = { git = "https://github.com/embassy-rs/embassy.git", rev = "6c336dce4a3b693f58a768378b6b860ffb25869d" }
+embassy-hal-internal = { git = "https://github.com/embassy-rs/embassy.git", rev = "6c336dce4a3b693f58a768378b6b860ffb25869d" }
+embassy-usb = { git = "https://github.com/embassy-rs/embassy.git", rev = "6c336dce4a3b693f58a768378b6b860ffb25869d" }
+embassy-usb-driver = { git = "https://github.com/embassy-rs/embassy.git", rev = "6c336dce4a3b693f58a768378b6b860ffb25869d" }
+embassy-executor-timer-queue = { git = "https://github.com/embassy-rs/embassy.git", rev = "6c336dce4a3b693f58a768378b6b860ffb25869d" }
+nrf-sdc = { git = "https://github.com/alexmoon/nrf-sdc.git", rev = "6a091b50e17025116c1cabe83e265ead3c67c8b5" }
+nrf-mpsl = { git = "https://github.com/alexmoon/nrf-sdc.git", rev = "6a091b50e17025116c1cabe83e265ead3c67c8b5" }

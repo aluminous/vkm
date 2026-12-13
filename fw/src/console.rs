@@ -1,0 +1,217 @@
+//! Runs console commands. The line editing, completion and parsing live in
+//! `vkm_core::console`; this is the part that touches the firmware.
+
+use core::fmt::Write;
+use core::sync::atomic::Ordering;
+
+use vkm_core::console::{parse, write_help, Command};
+use vkm_core::hidpp::{self, Message, Origin};
+use vkm_core::report::HIDPP_LONG_LEN;
+
+use crate::shared::{
+    self, BleCmd, ButtonOp, Console, BLE_CMD, LOG_ENABLED, MAX_BLE_HOSTS, MAX_DEVICES, TARGETS, VERSION,
+};
+
+pub fn banner(out: &mut Console) {
+    let _ = write!(out, "\r\nvkm {VERSION} - keyboard/mouse switch. 'help' lists commands, Tab completes.\r\n");
+    if let Some(text) = crate::crash::text() {
+        let _ = write!(out, "last crash: {text}\r\n");
+    }
+}
+
+fn ble(out: &mut Console, cmd: BleCmd) {
+    if BLE_CMD.try_send(cmd).is_err() {
+        let _ = out.write_str("busy, try again in a moment\r\n");
+    }
+}
+
+pub fn execute(mut out: Console, line: &str) {
+    let out = &mut out;
+    let command = match parse(line) {
+        Ok(Some(command)) => command,
+        Ok(None) => return,
+        Err(message) => {
+            let _ = write!(out, "{message}\r\n");
+            return;
+        }
+    };
+    defmt::info!("console: {=str}", line);
+    match command {
+        Command::Help => write_help(out),
+        Command::Version => {
+            let _ = write!(out, "vkm {VERSION}\r\n");
+        }
+        Command::Status => {
+            status(out);
+        }
+        Command::DeviceList => devices(out),
+        Command::HostList => hosts(out),
+        Command::DeviceScan { seconds } => {
+            let _ = write!(out, "scanning for {seconds} s - put the keyboard or mouse in pairing mode\r\n");
+            ble(out, BleCmd::Scan { seconds });
+        }
+        Command::DevicePair { entry } => ble(out, BleCmd::PairDevice { entry }),
+        Command::DeviceForget { slot } => {
+            if (slot as usize) < MAX_DEVICES {
+                ble(out, BleCmd::ForgetDevice { slot });
+            } else {
+                let _ = write!(out, "slots are 1..{MAX_DEVICES}\r\n");
+            }
+        }
+        Command::HostForget { slot } => {
+            if (slot as usize) < MAX_BLE_HOSTS {
+                ble(out, BleCmd::ForgetHost { slot });
+            } else {
+                let _ = write!(out, "slots are 1..{MAX_BLE_HOSTS}\r\n");
+            }
+        }
+        Command::HostPair => {
+            let _ = out.write_str("open for pairing for 2 minutes: look for \"vkm\" in the computer's Bluetooth settings\r\n");
+            ble(out, BleCmd::HostPairing);
+        }
+        Command::Switch(to) => match shared::switch(to) {
+            Ok(target) => {
+                let _ = write!(out, "input -> {}\r\n", shared::target_name(target));
+            }
+            Err(e) => {
+                let _ = write!(out, "{e}\r\n");
+            }
+        },
+        Command::HotkeyRecord => {
+            shared::start_recording();
+            let _ = out.write_str("press the key (with modifiers), extra mouse button or media key to use as the switch\r\n");
+        }
+        Command::HotkeyClear => {
+            shared::set_trigger(None);
+            ble(out, BleCmd::SaveSettings);
+            let _ = out.write_str("switch key cleared\r\n");
+        }
+        Command::HotkeyShow => {
+            hotkey(out);
+        }
+        Command::HidppPing { slot } => hidpp_send(out, slot, hidpp::ping(0x5A)),
+        Command::HidppSend { slot, payload } => {
+            let mut msg: Message = [0; HIDPP_LONG_LEN];
+            msg[1..1 + payload.len()].copy_from_slice(&payload);
+            // Function in the high nibble, our software ID in the low one.
+            msg[2] = (msg[2] & 0xF0) | hidpp::CONSOLE_SW_ID;
+            hidpp_send(out, slot, msg);
+        }
+        Command::ButtonList { slot } => button(out, slot, ButtonOp::List),
+        Command::ButtonMap { slot, cid, target } => button(out, slot, ButtonOp::Map { cid, target }),
+        Command::ButtonClear { slot, cid } => button(out, slot, ButtonOp::Clear { cid }),
+        Command::Log(on) => {
+            LOG_ENABLED.store(on, Ordering::Relaxed);
+            let _ = write!(out, "log {}\r\n", if on { "on" } else { "off" });
+        }
+        Command::Reboot => cortex_m::peripheral::SCB::sys_reset(),
+        Command::Dfu => crate::reboot_to_bootloader(),
+    }
+}
+
+fn button(out: &mut Console, slot: u8, op: ButtonOp) {
+    if (slot as usize) < MAX_DEVICES {
+        ble(out, BleCmd::Button { slot, op });
+    } else {
+        let _ = write!(out, "slots are 1..{MAX_DEVICES}\r\n");
+    }
+}
+
+fn hidpp_send(out: &mut Console, slot: u8, mut msg: Message) {
+    msg[0] = slot + 1;
+    if !shared::hidpp_from_host(Origin::Console, msg) {
+        let _ = write!(out, "slot {} has no connected HID++ device\r\n", slot + 1);
+    }
+}
+
+fn hotkey(out: &mut Console) {
+    let _ = out.write_str("switch key: ");
+    match shared::trigger() {
+        Some(trigger) => shared::write_trigger(out, trigger),
+        None => {
+            let _ = out.write_str("none (the dongle's button always switches)");
+        }
+    }
+    let _ = out.write_str("\r\n");
+}
+
+fn status(out: &mut Console) {
+    let active = shared::active_target();
+    let _ = write!(out, "input goes to: {}\r\n", shared::target_name(active));
+    hotkey(out);
+    hosts(out);
+    devices(out);
+}
+
+fn hosts(out: &mut Console) {
+    let active = shared::active_target();
+    shared::read_status(|s| {
+        let _ = out.write_str("hosts:\r\n");
+        for target in 0..TARGETS as u8 {
+            let mark = if target == active { '*' } else { ' ' };
+            let _ = write!(out, " {mark} {:<5}", shared::target_name(target));
+            if target == 0 {
+                let _ = write!(out, "{}\r\n", if s.usb_ready { "connected" } else { "not connected" });
+                continue;
+            }
+            let host = &s.hosts[target as usize - 1];
+            if !host.paired {
+                let _ = out.write_str("empty\r\n");
+                continue;
+            }
+            shared::write_addr(out, &host.addr);
+            let _ = write!(out, "  {}", if host.connected { "connected" } else { "not connected" });
+            if host.connected && host.interval_us != 0 {
+                let us = host.interval_us;
+                let _ = write!(out, ", {}.{:02} ms, latency {}", us / 1000, us % 1000 / 10, host.latency);
+            }
+            let _ = out.write_str("\r\n");
+        }
+        let _ = write!(out, "   queue overflows: usb {}, ble1 {}, ble2 {}\r\n", s.overflows[0], s.overflows[1], s.overflows[2]);
+        if s.host_pairing {
+            let _ = out.write_str("   (open for pairing)\r\n");
+        }
+    });
+}
+
+fn devices(out: &mut Console) {
+    shared::read_status(|s| {
+        let _ = out.write_str("devices:\r\n");
+        for (i, d) in s.devices.iter().enumerate() {
+            let _ = write!(out, "   {}  ", i + 1);
+            if !d.paired {
+                let _ = out.write_str("empty\r\n");
+                continue;
+            }
+            shared::write_addr(out, &d.addr);
+            let _ = write!(out, "  {:<24} ", d.name.as_str());
+            if d.connected {
+                let _ = out.write_str("connected");
+                for (flag, name) in [(d.keyboard, "keyboard"), (d.mouse, "mouse"), (d.hidpp, "hid++")] {
+                    if flag {
+                        let _ = write!(out, " {name}");
+                    }
+                }
+            } else {
+                let _ = out.write_str("not connected");
+            }
+            let _ = out.write_str("\r\n");
+            if d.connected {
+                let _ = write!(out, "      link: ");
+                match d.interval_us {
+                    0 => {
+                        let _ = out.write_str("7.5-11.25 ms");
+                    }
+                    us => {
+                        let _ = write!(out, "{}.{:02} ms, latency {}", us / 1000, us % 1000 / 10, d.latency);
+                    }
+                }
+                let _ = write!(
+                    out,
+                    "; {} reports, {} pauses of 40-400 ms (longest {} ms)\r\n",
+                    d.reports, d.gaps, d.longest_gap_ms
+                );
+            }
+        }
+    });
+}
