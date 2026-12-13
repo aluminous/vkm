@@ -33,6 +33,7 @@ const fn group(name: &'static str, help: &'static str, sub: &'static [Node]) -> 
 pub static COMMANDS: &[Node] = &[
     leaf("help", "", "show this list"),
     leaf("status", "", "connections, active host, switch key"),
+    leaf("json", "", "the status as one line of JSON, for configuration tools"),
     group(
         "device",
         "keyboards and mice (inputs)",
@@ -61,6 +62,8 @@ pub static COMMANDS: &[Node] = &[
             leaf("usb", "", "the USB host"),
             leaf("ble1", "", "Bluetooth host 1"),
             leaf("ble2", "", "Bluetooth host 2"),
+            leaf("ble3", "", "Bluetooth host 3"),
+            leaf("ble4", "", "Bluetooth host 4"),
         ],
     ),
     group(
@@ -130,6 +133,7 @@ pub enum SwitchTo {
 pub enum Command {
     Help,
     Status,
+    Json,
     DeviceScan { seconds: u8 },
     DevicePair { entry: u8 },
     DeviceList,
@@ -189,6 +193,7 @@ pub fn parse(line: &str) -> Result<Option<Command>, &'static str> {
     let cmd = match (first, second) {
         ("help" | "?", _) => Command::Help,
         ("status", _) => Command::Status,
+        ("json", _) => Command::Json,
         ("device", Some("scan")) => Command::DeviceScan {
             seconds: match t.next() {
                 None => 8,
@@ -208,9 +213,10 @@ pub fn parse(line: &str) -> Result<Option<Command>, &'static str> {
         ("switch", None | Some("next")) => Command::Switch(SwitchTo::Next),
         ("switch", Some("recent")) => Command::Switch(SwitchTo::Recent),
         ("switch", Some("usb")) => Command::Switch(SwitchTo::Usb),
-        ("switch", Some("ble1")) => Command::Switch(SwitchTo::Ble(0)),
-        ("switch", Some("ble2")) => Command::Switch(SwitchTo::Ble(1)),
-        ("switch", _) => return Err("switch recent | next | usb | ble1 | ble2"),
+        ("switch", Some(host)) => match host.strip_prefix("ble").and_then(|n| n.parse::<u8>().ok()) {
+            Some(n @ 1..=9) => Command::Switch(SwitchTo::Ble(n - 1)),
+            _ => return Err("switch recent | next | usb | ble<n>"),
+        },
         ("hotkey", Some("record")) => Command::HotkeyRecord,
         ("hotkey", Some("clear")) => Command::HotkeyClear,
         ("hotkey", None | Some("show")) => Command::HotkeyShow,
@@ -291,7 +297,7 @@ pub struct Completion {
     /// Text to append to the line.
     pub append: String<24>,
     /// Alternatives to show when the line cannot be extended.
-    pub candidates: Vec<&'static str, 12>,
+    pub candidates: Vec<&'static str, 16>,
     /// Argument placeholder to show when an argument is expected here.
     pub hint: &'static str,
 }
@@ -537,7 +543,7 @@ mod tests {
         assert_eq!(complete("ho").candidates.as_slice(), ["host", "hotkey"]);
         // "switch ble" → ble1, ble2.
         assert_eq!(complete("switch b").append.as_str(), "le");
-        assert_eq!(complete("switch ble").candidates.as_slice(), ["ble1", "ble2"]);
+        assert_eq!(complete("switch ble").candidates.as_slice(), ["ble1", "ble2", "ble3", "ble4"]);
     }
 
     #[test]
@@ -584,6 +590,9 @@ mod tests {
         assert!(parse("device pair").is_err());
         assert_eq!(parse("switch"), Ok(Some(Command::Switch(SwitchTo::Next))));
         assert_eq!(parse("switch ble2"), Ok(Some(Command::Switch(SwitchTo::Ble(1)))));
+        assert_eq!(parse("switch ble4"), Ok(Some(Command::Switch(SwitchTo::Ble(3)))));
+        assert!(parse("switch ble0").is_err());
+        assert!(parse("switch sideways").is_err());
         let Ok(Some(Command::HidppSend { slot, payload })) = parse("hidpp send 1 00 1E aa") else {
             panic!()
         };

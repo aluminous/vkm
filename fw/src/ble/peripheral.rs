@@ -13,7 +13,7 @@ use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer};
-use heapless::Vec;
+use heapless::{String, Vec};
 use trouble_host::prelude::*;
 use vkm_core::console::{LineEditor, SwitchTo};
 use vkm_core::hidpp::{Message, Origin};
@@ -21,7 +21,9 @@ use vkm_core::report::{Out, BLE_REPORT_MAP, BLE_REPORT_MAP_LEN, HIDPP_LONG_LEN};
 
 use super::{Ctrl, Ctx, Pool};
 use crate::console;
-use crate::shared::{self, Console, BLE_OUT, CONSOLE_BLE, CONSOLE_BLE_OPEN, HIDPP_TO_BLE, MAX_BLE_HOSTS};
+use crate::shared::{
+    self, Console, BLE_OUT, CONSOLE_BLE, CONSOLE_BLE_OPEN, CONSOLE_CFG, CONSOLE_CFG_OPEN, HIDPP_TO_BLE, MAX_BLE_HOSTS,
+};
 use crate::store::{Key, PeerRecord, CCCD_MAX};
 
 /// Name computers see when pairing.
@@ -30,6 +32,8 @@ const NAME: &str = "vkm";
 const PAIRING_WINDOW_SECS: u64 = 120;
 /// Console bytes per notification; fits the smallest ATT MTU.
 const CONSOLE_CHUNK: usize = 20;
+/// Largest piece of the configuration stream sent in one notification.
+const CONFIG_CHUNK: usize = 180;
 
 #[gatt_server]
 struct Server {
@@ -38,6 +42,7 @@ struct Server {
     _battery: BatteryService,
     _device_info: DeviceInfoService,
     console: ConsoleService,
+    config: ConfigService,
 }
 
 #[gatt_service(uuid = service::HUMAN_INTERFACE_DEVICE)]
@@ -97,6 +102,19 @@ struct ConsoleService {
     tx: Vec<u8, CONSOLE_CHUNK>,
 }
 
+/// The configuration stream (see "Configuration protocol" in the README):
+/// bytes written to `rx` are command lines, `tx` notifies the answers.
+/// Unlike the console it needs no pairing, so that a phone or browser can
+/// configure the dongle without becoming one of its hosts. What it needs
+/// instead is described at `session`.
+#[gatt_service(uuid = "8a1f0001-3c5e-4b7a-9d2e-766b6d636667")]
+struct ConfigService {
+    #[characteristic(uuid = "8a1f0002-3c5e-4b7a-9d2e-766b6d636667", write, write_without_response)]
+    rx: Vec<u8, CONFIG_CHUNK>,
+    #[characteristic(uuid = "8a1f0003-3c5e-4b7a-9d2e-766b6d636667", notify)]
+    tx: Vec<u8, CONFIG_CHUNK>,
+}
+
 type Advertising<'a> = Mutex<NoopRawMutex, Peripheral<'a, Ctrl, Pool>>;
 
 pub async fn run<'a>(ctx: &'a Ctx<'a>, peripheral: Peripheral<'a, Ctrl, Pool>) -> ! {
@@ -108,8 +126,9 @@ pub async fn run<'a>(ctx: &'a Ctx<'a>, peripheral: Peripheral<'a, Ctrl, Pool>) -
         Err(e) => defmt::panic!("GATT server: {}", e),
     };
     let advertising: Advertising<'a> = Mutex::new(peripheral);
-    // One worker per host slot, so that many hosts can be connected at once.
-    let workers = [(); MAX_BLE_HOSTS].map(|()| worker(ctx, &server, &advertising));
+    // One worker per host slot, so that many hosts can be connected at
+    // once, and one more for a configuration tool that is not a host.
+    let workers = [(); MAX_BLE_HOSTS + 1].map(|()| worker(ctx, &server, &advertising));
     join(join_array(workers), pairing_window(ctx)).await.1
 }
 
@@ -134,16 +153,15 @@ async fn worker<'a>(ctx: &'a Ctx<'a>, server: &Server<'_>, advertising: &Adverti
         // Holding the lock while advertising means one worker advertises
         // and the others wait their turn.
         // Advertising takes radio time away from the keyboards and mice,
-        // enough to make a pointer stutter, so only do it while a host is
-        // expected: one is paired but away, or pairing is open.
+        // so only do it while it can be useful (see `advertising_needed`).
         while !advertising_needed() {
-            Timer::after_millis(500).await;
+            Timer::after_millis(250).await;
         }
         let conn = {
             let mut peripheral = advertising.lock().await;
             let unneeded = async {
                 while advertising_needed() {
-                    Timer::after_millis(500).await;
+                    Timer::after_millis(100).await;
                 }
             };
             match select(advertise(&mut peripheral), unneeded).await {
@@ -164,8 +182,12 @@ async fn worker<'a>(ctx: &'a Ctx<'a>, server: &Server<'_>, advertising: &Adverti
     }
 }
 
+/// Pairing is open, or a paired host is away and looking for it disturbs
+/// nothing: no keyboard or mouse is sending input, or the input has
+/// nowhere to go anyway. Smooth input comes before reconnecting hosts.
 fn advertising_needed() -> bool {
-    shared::read_status(|s| s.host_pairing || s.hosts.iter().any(|h| h.paired && !h.connected))
+    let (pairing, away) = shared::read_status(|s| (s.host_pairing, s.hosts.iter().any(|h| h.paired && !h.connected)));
+    pairing || (away && (shared::input_quiet() || !shared::target_ready(shared::active_target())))
 }
 
 async fn advertise<'a>(
@@ -230,6 +252,8 @@ async fn session(ctx: &Ctx<'_>, server: &Server<'_>, conn: &GattConnection<'_, '
     let ready: Signal<NoopRawMutex, usize> = Signal::new();
     // Set when this host starts using the console.
     let console_open: Signal<NoopRawMutex, ()> = Signal::new();
+    // Set when this connection starts using the configuration stream.
+    let config_open: Signal<NoopRawMutex, ()> = Signal::new();
 
     let kicked = async {
         match known {
@@ -237,16 +261,22 @@ async fn session(ctx: &Ctx<'_>, server: &Server<'_>, conn: &GattConnection<'_, '
             None => core::future::pending().await,
         }
     };
-    let ended = select5(
-        events(ctx, server, conn, known, &slot, &ready, &console_open),
-        outputs(server, conn, &ready),
-        console_output(server, conn, &console_open),
-        kicked,
-        timing(ctx, raw, &slot),
+    let ended = select(
+        select5(
+            events(ctx, server, conn, known, &slot, &ready, &console_open, &config_open),
+            outputs(server, conn, &ready),
+            console_output(server, conn, &console_open),
+            kicked,
+            timing(ctx, raw, &slot),
+        ),
+        config_output(server, conn, &config_open),
     )
     .await;
-    if let Either5::Fourth(()) = ended {
+    if let Either::First(Either5::Fourth(())) = ended {
         raw.disconnect();
+    }
+    if config_open.signaled() {
+        CONSOLE_CFG_OPEN.store(false, Ordering::Relaxed);
     }
 
     if console_open.signaled() {
@@ -348,9 +378,11 @@ async fn events(
     slot: &Cell<Option<usize>>,
     ready: &Signal<NoopRawMutex, usize>,
     console_open: &Signal<NoopRawMutex, ()>,
+    config_open: &Signal<NoopRawMutex, ()>,
 ) {
     let raw = conn.raw();
     let mut editor = LineEditor::new();
+    let mut config_line: String<{ vkm_core::console::LINE_MAX }> = String::new();
     loop {
         // Only the host that has the console open listens for redraws.
         let redraw = async {
@@ -378,11 +410,26 @@ async fn events(
                 (Some(known), _) => host_ready(known, slot, ready),
                 (None, Some(bond)) => {
                     let free = ctx.peers.borrow().hosts.iter().position(|r| r.is_none());
-                    let Some(free) = free else {
-                        shared::announce(format_args!("both Bluetooth host slots are in use - 'host forget <slot>' first"));
-                        let _ = ctx.stack.remove_bond_information(bond.identity);
-                        raw.disconnect();
-                        continue;
+                    let free = match free {
+                        Some(free) => free,
+                        None => {
+                            // Full: the host that has gone unused the
+                            // longest makes room.
+                            let oldest = shared::least_recent_host();
+                            super::forget_host(ctx, oldest).await;
+                            shared::announce(format_args!(
+                                "host slots full: forgot ble{}, the one unused the longest",
+                                oldest + 1
+                            ));
+                            // Let its connection close before the slot is reused.
+                            for _ in 0..100 {
+                                if !shared::read_status(|s| s.hosts[oldest].connected) {
+                                    break;
+                                }
+                                Timer::after_millis(20).await;
+                            }
+                            oldest
+                        }
                     };
                     let record = PeerRecord {
                         addr: raw.peer_address(),
@@ -466,6 +513,29 @@ async fn events(
                                 msg[..data.len()].copy_from_slice(data);
                                 shared::hidpp_from_host(Origin::Host(slot as u8 + 1), msg);
                             }
+                        } else if handle == server.config.rx.handle && (slot.get().is_some() || known.is_none()) {
+                            // From a host, or from a stranger who was let
+                            // in because pairing is open (see `session`).
+                            if !config_open.signaled() {
+                                let mut stale = [0u8; 64];
+                                while CONSOLE_CFG.try_read(&mut stale).is_ok() {}
+                                CONSOLE_CFG_OPEN.store(true, Ordering::Relaxed);
+                                config_open.signal(());
+                            }
+                            for byte in data {
+                                match *byte {
+                                    b'\r' | b'\n' => {
+                                        if !config_line.is_empty() {
+                                            console::execute(Console::Config, &config_line);
+                                            config_line.clear();
+                                        }
+                                    }
+                                    byte if byte.is_ascii() && !byte.is_ascii_control() => {
+                                        let _ = config_line.push(byte as char);
+                                    }
+                                    _ => {}
+                                }
+                            }
                         } else if handle == server.console.rx.handle && slot.get().is_some() {
                             let mut out = Console::Ble;
                             if !console_open.signaled() {
@@ -540,6 +610,22 @@ async fn outputs(server: &Server<'_>, conn: &GattConnection<'_, '_, Pool>, ready
             Either::Second(msg) => {
                 let _ = hid.hidpp_in.notify(conn, &msg, true).await;
             }
+        }
+    }
+}
+
+/// Sends the configuration stream to the connection that is using it.
+async fn config_output(server: &Server<'_>, conn: &GattConnection<'_, '_, Pool>, open: &Signal<NoopRawMutex, ()>) {
+    while !open.signaled() {
+        Timer::after_millis(100).await;
+    }
+    let mut buf = [0u8; CONFIG_CHUNK];
+    loop {
+        // A notification carries three bytes less than the link's packet size.
+        let room = (conn.raw().att_mtu() as usize).saturating_sub(3).clamp(20, CONFIG_CHUNK);
+        let n = CONSOLE_CFG.read(&mut buf[..room]).await;
+        if let Ok(chunk) = Vec::<u8, CONFIG_CHUNK>::from_slice(&buf[..n]) {
+            let _ = server.config.tx.notify(conn, &chunk, false).await;
         }
     }
 }

@@ -242,16 +242,25 @@ async fn scan(central: &mut Central<'_, Ctrl, Pool>, seconds: u8) {
     let found = SCAN.lock(|s| s.borrow().clone());
     if found.is_empty() {
         let _ = out.write_str("\r\nno keyboards or mice found - is the device in pairing mode?\r\n");
+        shared::event(format_args!("{{\"type\":\"scan_end\",\"count\":0}}"));
         shared::prompt();
         return;
     }
     let _ = out.write_str("\r\nfound:\r\n");
     for (i, e) in found.iter().enumerate() {
+        shared::event(format_args!(
+            "{{\"type\":\"found\",\"n\":{},\"addr\":\"{}\",\"rssi\":{},\"name\":{}}}",
+            i + 1,
+            shared::Addr(&e.addr.addr.into_inner()),
+            e.rssi,
+            shared::Json(&e.name)
+        ));
         let _ = write!(out, "  {}  ", i + 1);
         shared::write_addr(&mut out, &e.addr.addr.into_inner());
         let _ = write!(out, "  {:>4} dBm  {}\r\n", e.rssi, e.name.as_str());
     }
     let _ = out.write_str("pair with 'device pair <n>'\r\n");
+    shared::event(format_args!("{{\"type\":\"scan_end\",\"count\":{}}}", found.len()));
     shared::prompt();
 }
 

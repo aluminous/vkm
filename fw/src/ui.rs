@@ -2,9 +2,10 @@
 //!
 //! * Button, short press: send input to the host used before this one. A
 //!   second quick press goes on to the one before that.
-//! * Button, held for two seconds: let a new Bluetooth host pair.
+//! * Button, held for two seconds: let a new Bluetooth host pair. (A
+//!   trackball button set up with `button map … switch` does both too.)
 //! * Green LED (LD1): input goes to the USB host.
-//! * RGB LED (LD2): blue = Bluetooth host 1, red = Bluetooth host 2.
+//! * RGB LED (LD2): Bluetooth host 1 = blue, 2 = red, 3 = green, 4 = purple.
 //!   Blinking means that host is not connected. A fast blue blink means a
 //!   new Bluetooth host may pair.
 
@@ -48,6 +49,8 @@ pub async fn task(button: Input<'static>, mut leds: Leds) -> ! {
             crate::reboot_to_bootloader();
         }
 
+        shared::switch_button_tick();
+
         // The 10 ms sampling period doubles as debouncing.
         if button.is_low() {
             held += 1;
@@ -70,8 +73,8 @@ pub async fn task(button: Input<'static>, mut leds: Leds) -> ! {
         let lit = ready || (tick / 50) % 2 == 0;
         let fast = (tick / 10) % 2 == 0;
         set(&mut leds.usb, active == 0 && lit);
-        set(&mut leds.green, false);
-        set(&mut leds.red, active == 2 && lit);
-        set(&mut leds.blue, if pairing { fast } else { active == 1 && lit });
+        set(&mut leds.green, active == 3 && lit);
+        set(&mut leds.red, (active == 2 || active == 4) && lit);
+        set(&mut leds.blue, if pairing { fast } else { (active == 1 || active == 4) && lit });
     }
 }

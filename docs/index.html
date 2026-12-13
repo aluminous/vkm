@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vkm configurator</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f4f5f7; --card: #ffffff; --text: #16181d; --muted: #667085;
+    --line: #e2e5ea; --accent: #2456d6; --accent-text: #ffffff;
+    --good: #18794e; --warn: #b54708; --danger: #c0362c; --field: #f4f5f7;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #101216; --card: #191c22; --text: #e8eaee; --muted: #98a1b0;
+      --line: #2a2f38; --accent: #6f9bff; --accent-text: #0b1020;
+      --good: #4cc38a; --warn: #f0a04b; --danger: #ff8272; --field: #101216;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 720px; margin: 0 auto; padding: 16px 16px 48px; }
+  header { display: flex; align-items: center; gap: 12px; padding: 8px 0 16px; }
+  header h1 { font-size: 22px; margin: 0; flex: 1; letter-spacing: -0.01em; }
+  header h1 small { font-size: 13px; font-weight: 400; color: var(--muted); margin-left: 8px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 14px; }
+  .row { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); }
+  .row:first-of-type { border-top: 0; padding-top: 2px; }
+  .row .what { flex: 1; min-width: 0; }
+  .row .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .detail { font-size: 13px; color: var(--muted); }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--line); flex: none; }
+  .dot.on { background: var(--good); }
+  .tag { font-size: 12px; font-weight: 600; color: var(--accent); border: 1px solid var(--accent); border-radius: 999px; padding: 1px 8px; margin-left: 6px; }
+  button {
+    font: inherit; font-size: 14px; font-weight: 600; border-radius: 8px; padding: 8px 12px;
+    border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; min-height: 38px;
+  }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+  button.danger { color: var(--danger); }
+  button:disabled { opacity: 0.45; cursor: default; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .note { font-size: 14px; color: var(--muted); margin: 0 0 4px; }
+  .banner { border-left: 3px solid var(--warn); padding: 8px 12px; margin-bottom: 14px; background: var(--card); border-radius: 6px; font-size: 14px; }
+  select, input[type=text] {
+    font: inherit; font-size: 14px; padding: 8px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--field); color: var(--text); min-height: 38px; max-width: 100%;
+  }
+  #log {
+    font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word;
+    background: var(--field); border: 1px solid var(--line); border-radius: 8px; padding: 10px; height: 180px; overflow-y: auto; margin: 0 0 8px;
+  }
+  form { display: flex; gap: 8px; }
+  form input { flex: 1; min-width: 0; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>vkm <small id="version"></small></h1>
+    <span id="state" class="note">Not connected</span>
+    <button id="connect" class="primary">Connect</button>
+  </header>
+
+  <div id="unsupported" class="banner" hidden>
+    This browser has no Web Bluetooth. Use Chrome or Edge on a computer or on Android.
+    On iPhone and iPad, Safari cannot do this; an app such as Bluefy can.
+  </div>
+
+  <section id="intro">
+    <h2>Connecting</h2>
+    <p class="note">
+      Hold the dongle's button, or your switch button, for two seconds. The dongle's blue light
+      blinks quickly and it accepts this page for the next two minutes. Then press Connect and pick "vkm".
+    </p>
+    <p class="note">
+      This page only configures the dongle. Connecting it does not make this computer or phone
+      one of the dongle's hosts.
+    </p>
+  </section>
+
+  <div id="panels" hidden>
+    <section>
+      <h2>Hosts</h2>
+      <div id="hosts"></div>
+      <div class="actions">
+        <button id="pair-host">Pair a new host</button>
+      </div>
+      <p class="note" id="pairing-note" hidden>
+        Open for pairing: choose "vkm" in the new computer's Bluetooth settings within two minutes.
+        If all four slots are taken, the host unused the longest is replaced.
+      </p>
+    </section>
+
+    <section>
+      <h2>Keyboards and mice</h2>
+      <div id="devices"></div>
+      <div class="actions">
+        <button id="scan">Add a keyboard or mouse</button>
+      </div>
+      <p class="note" id="scan-note" hidden></p>
+      <div id="found"></div>
+    </section>
+
+    <section id="buttons-panel" hidden>
+      <h2 id="buttons-title">Buttons</h2>
+      <div id="buttons"></div>
+      <p class="note">Changes are stored on the dongle and sent to the device each time it connects.</p>
+    </section>
+
+    <section>
+      <h2>Switch key</h2>
+      <p class="note">A key, extra mouse button or media key that switches hosts: one press for the
+        host used before this one, a quick second press for the one before that.</p>
+      <div class="row"><span class="what"><span class="name" id="switch-key">none</span></span></div>
+      <div class="actions">
+        <button id="record">Record</button>
+        <button id="clear-key">Clear</button>
+      </div>
+      <p class="note" id="record-note" hidden>Now press the key or button on one of the connected devices.</p>
+    </section>
+
+    <section>
+      <h2>Console</h2>
+      <pre id="log"></pre>
+      <form id="console">
+        <input type="text" id="command" placeholder="command, e.g. help" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button>Send</button>
+      </form>
+    </section>
+  </div>
+</main>
+
+<script>
+"use strict";
+
+// The dongle's configuration protocol is a stream of text lines, the same
+// commands as its serial console. Lines that start with "{" are JSON for
+// this page; everything else is text for a person. Only this class knows
+// that the stream travels over Bluetooth: a serial or HID transport needs
+// the same three members (connect, send, onLine/onClose).
+class BluetoothTransport {
+  static SERVICE = "8a1f0001-3c5e-4b7a-9d2e-766b6d636667";
+  static RX = "8a1f0002-3c5e-4b7a-9d2e-766b6d636667";
+  static TX = "8a1f0003-3c5e-4b7a-9d2e-766b6d636667";
+
+  constructor() {
+    this.onLine = () => {};
+    this.onClose = () => {};
+    this.pending = "";
+    this.queue = Promise.resolve();
+    this.decoder = new TextDecoder();
+  }
+
+  async connect() {
+    this.device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: "vkm" }],
+      optionalServices: [BluetoothTransport.SERVICE],
+    });
+    this.device.addEventListener("gattserverdisconnected", () => this.onClose());
+    const gatt = await this.device.gatt.connect();
+    const service = await gatt.getPrimaryService(BluetoothTransport.SERVICE);
+    this.rx = await service.getCharacteristic(BluetoothTransport.RX);
+    const tx = await service.getCharacteristic(BluetoothTransport.TX);
+    tx.addEventListener("characteristicvaluechanged", (e) => this.received(e.target.value));
+    await tx.startNotifications();
+  }
+
+  received(view) {
+    this.pending += this.decoder.decode(view, { stream: true });
+    const lines = this.pending.split("\n");
+    this.pending = lines.pop();
+    for (const line of lines) {
+      const text = line.replace(/\r/g, "");
+      if (text.trim() !== "") this.onLine(text);
+    }
+  }
+
+  // Writes are queued: Bluetooth allows one at a time.
+  send(line) {
+    const bytes = new TextEncoder().encode(line + "\n");
+    this.queue = this.queue.then(async () => {
+      for (let i = 0; i < bytes.length; i += 100) {
+        await this.rx.writeValueWithResponse(bytes.slice(i, i + 100));
+      }
+    }).catch((e) => this.onLine("(not sent: " + e.message + ")"));
+    return this.queue;
+  }
+
+  close() {
+    if (this.device && this.device.gatt.connected) this.device.gatt.disconnect();
+  }
+}
+
+const $ = (id) => document.getElementById(id);
+let link = null;
+let status = null;
+let poll = null;
+let buttonSlot = 0;
+let buttonList = [];
+let buttonDraft = [];
+let found = [];
+
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+function log(text) {
+  const box = $("log");
+  box.textContent += text + "\n";
+  box.scrollTop = box.scrollHeight;
+}
+
+function send(command) {
+  if (!link) return;
+  log("> " + command);
+  link.send(command);
+  // Most commands change something the status shows.
+  setTimeout(refresh, 400);
+}
+
+function refresh() {
+  if (link) link.send("json");
+}
+
+function onLine(line) {
+  if (line.startsWith("{")) {
+    let message;
+    try { message = JSON.parse(line); } catch { log(line); return; }
+    handle(message);
+  } else {
+    log(line);
+    if (/switch key recorded/.test(line)) $("record-note").hidden = true;
+  }
+}
+
+function handle(m) {
+  switch (m.type) {
+    case "status":
+      status = m;
+      renderStatus();
+      break;
+    case "found":
+      found.push(m);
+      break;
+    case "scan_end":
+      renderFound();
+      break;
+    case "button":
+      if (m.slot === buttonSlot) buttonDraft.push(m);
+      break;
+    case "buttons_end":
+      if (m.slot === buttonSlot) { buttonList = buttonDraft; renderButtons(); }
+      break;
+  }
+}
+
+function renderStatus() {
+  $("version").textContent = status.version;
+  $("switch-key").textContent = status.switch_key;
+  $("pairing-note").hidden = !status.pairing;
+
+  const hosts = $("hosts");
+  hosts.replaceChildren();
+  for (const h of status.hosts) {
+    if (!h.paired) continue;
+    const active = h.id === status.active;
+    const title = el("div", { className: "name" }, h.id === 0 ? "USB" : "Bluetooth " + h.id);
+    if (active) title.append(el("span", { className: "tag" }, "receiving input"));
+    let detail = h.connected ? "connected" : "not connected";
+    if (h.id !== 0) detail += " · " + h.addr;
+    const row = el("div", { className: "row" },
+      el("span", { className: "dot" + (h.connected ? " on" : "") }),
+      el("div", { className: "what" }, title, el("div", { className: "detail" }, detail)));
+    if (!active) {
+      row.append(el("button", { disabled: !h.connected, onclick: () => send("switch " + h.name) }, "Use"));
+    }
+    if (h.id !== 0) {
+      row.append(el("button", {
+        className: "danger",
+        onclick: () => {
+          if (confirm("Forget Bluetooth host " + h.id + "? Also remove \"vkm\" from that computer's Bluetooth settings.")) {
+            send("host forget " + h.id);
+          }
+        },
+      }, "Forget"));
+    }
+    hosts.append(row);
+  }
+  const free = status.hosts.filter((h) => !h.paired).length;
+  hosts.append(el("p", { className: "note" }, free + " of " + (status.hosts.length - 1) + " Bluetooth host slots free."));
+
+  const devices = $("devices");
+  devices.replaceChildren();
+  let any = false;
+  for (const d of status.devices) {
+    if (!d.paired) continue;
+    any = true;
+    const kinds = [d.keyboard && "keyboard", d.mouse && "mouse"].filter(Boolean).join(", ");
+    const detail = (d.connected ? "connected" + (kinds ? " · " + kinds : "") : "not connected") + " · " + d.addr;
+    const row = el("div", { className: "row" },
+      el("span", { className: "dot" + (d.connected ? " on" : "") }),
+      el("div", { className: "what" },
+        el("div", { className: "name" }, d.name || "(unnamed)"),
+        el("div", { className: "detail" }, detail)));
+    if (d.connected && d.hidpp) {
+      row.append(el("button", { onclick: () => loadButtons(d) }, "Buttons"));
+    }
+    row.append(el("button", {
+      className: "danger",
+      onclick: () => {
+        if (confirm("Forget " + (d.name || "this device") + "? It will have to be paired again.")) {
+          send("device forget " + d.slot);
+        }
+      },
+    }, "Forget"));
+    devices.append(row);
+  }
+  if (!any) devices.append(el("p", { className: "note" }, "No keyboard or mouse is paired yet."));
+}
+
+function renderFound() {
+  const box = $("found");
+  box.replaceChildren();
+  $("scan").disabled = false;
+  $("scan-note").hidden = false;
+  $("scan-note").textContent = found.length
+    ? "Found:"
+    : "Nothing found. Put the keyboard or mouse in pairing mode and try again.";
+  for (const f of found) {
+    box.append(el("div", { className: "row" },
+      el("div", { className: "what" },
+        el("div", { className: "name" }, f.name || "(unnamed)"),
+        el("div", { className: "detail" }, f.addr + " · " + f.rssi + " dBm")),
+      el("button", {
+        className: "primary",
+        onclick: () => { send("device pair " + f.n); box.replaceChildren(); $("scan-note").textContent = "Pairing… a keyboard may ask you to type a code shown in the console below."; },
+      }, "Pair")));
+  }
+}
+
+function loadButtons(device) {
+  buttonSlot = device.slot;
+  buttonDraft = [];
+  $("buttons-panel").hidden = false;
+  $("buttons-title").textContent = "Buttons of " + (device.name || "device " + device.slot);
+  $("buttons").replaceChildren(el("p", { className: "note" }, "Reading…"));
+  send("button list " + device.slot);
+}
+
+function controlLabel(b) {
+  return b.name || "0x" + b.cid.toString(16).padStart(4, "0");
+}
+
+function renderButtons() {
+  const box = $("buttons");
+  box.replaceChildren();
+  for (const b of buttonList) {
+    const row = el("div", { className: "row" },
+      el("div", { className: "what" }, el("div", { className: "name" }, controlLabel(b))));
+    if (!b.remap && !b.divert) {
+      row.append(el("span", { className: "detail" }, "fixed"));
+    } else {
+      const select = el("select");
+      select.append(el("option", { value: "self" }, "its own function"));
+      if (b.divert) select.append(el("option", { value: "switch" }, "switch hosts"));
+      if (b.remap) {
+        for (const other of buttonList) {
+          if (other.cid !== b.cid && other.remap) {
+            select.append(el("option", { value: other.cid.toString(16) }, "act as " + controlLabel(other)));
+          }
+        }
+      }
+      select.value = b.switch ? "switch" : b.target ? b.target.toString(16) : "self";
+      select.onchange = () => {
+        const cid = b.cid.toString(16);
+        if (select.value === "self") send("button clear " + buttonSlot + " " + cid);
+        else send("button map " + buttonSlot + " " + cid + " " + select.value);
+      };
+      row.append(select);
+    }
+    box.append(row);
+  }
+}
+
+function setConnected(connected) {
+  $("panels").hidden = !connected;
+  $("intro").hidden = connected;
+  $("connect").textContent = connected ? "Disconnect" : "Connect";
+  $("state").textContent = connected ? "Connected" : "Not connected";
+  clearInterval(poll);
+  if (connected) {
+    refresh();
+    poll = setInterval(refresh, 3000);
+  } else {
+    link = null;
+    $("buttons-panel").hidden = true;
+  }
+}
+
+$("connect").onclick = async () => {
+  if (link) { link.close(); return; }
+  const transport = new BluetoothTransport();
+  transport.onLine = onLine;
+  transport.onClose = () => setConnected(false);
+  $("state").textContent = "Connecting…";
+  try {
+    await transport.connect();
+    link = transport;
+    setConnected(true);
+  } catch (e) {
+    $("state").textContent = e.name === "NotFoundError" ? "Not connected" : "Could not connect: " + e.message;
+  }
+};
+
+$("pair-host").onclick = () => send("host pair");
+$("scan").onclick = () => {
+  found = [];
+  $("found").replaceChildren();
+  $("scan").disabled = true;
+  $("scan-note").hidden = false;
+  $("scan-note").textContent = "Looking for 8 seconds. Put the keyboard or mouse in pairing mode.";
+  send("device scan 8");
+  setTimeout(() => { $("scan").disabled = false; }, 12000);
+};
+$("record").onclick = () => { send("hotkey record"); $("record-note").hidden = false; };
+$("clear-key").onclick = () => { send("hotkey clear"); $("record-note").hidden = true; };
+$("console").onsubmit = (e) => {
+  e.preventDefault();
+  const command = $("command").value.trim();
+  if (command) send(command);
+  $("command").value = "";
+};
+
+if (!navigator.bluetooth) {
+  $("unsupported").hidden = false;
+  $("connect").disabled = true;
+}
+</script>
+</body>
+</html>

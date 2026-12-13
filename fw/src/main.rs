@@ -49,7 +49,7 @@ bind_interrupts!(struct Irqs {
 const ACL_SIZE: u16 = 251;
 /// Memory for the radio controller. It logs a warning with the exact
 /// amount it needs if this is more than necessary, and fails if it is less.
-const SDC_MEM: usize = 16384;
+const SDC_MEM: usize = 49152;
 
 #[embassy_executor::task]
 async fn mpsl_task(mpsl: &'static MultiprotocolServiceLayer<'static>) -> ! {
@@ -73,7 +73,7 @@ fn build_sdc<'d, const N: usize>(
         .support_phy_update_peripheral()
         .support_le_2m_phy()
         .central_count(shared::MAX_DEVICES as u8)?
-        .peripheral_count(shared::MAX_BLE_HOSTS as u8)?
+        .peripheral_count(shared::MAX_BLE_HOSTS as u8 + 1)?
         .buffer_cfg(ACL_SIZE, ACL_SIZE, 3, 3)?
         .build(p, rng, mpsl, mem)
 }

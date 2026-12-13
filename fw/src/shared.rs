@@ -19,7 +19,7 @@ use vkm_core::router::{Action, Router, Sink, Trigger};
 /// Paired keyboards and mice.
 pub const MAX_DEVICES: usize = 3;
 /// Paired Bluetooth hosts. The USB host is always present in addition.
-pub const MAX_BLE_HOSTS: usize = 2;
+pub const MAX_BLE_HOSTS: usize = 4;
 /// Hosts input can be sent to: 0 is USB, 1.. are Bluetooth hosts.
 pub const TARGETS: usize = 1 + MAX_BLE_HOSTS;
 
@@ -66,9 +66,37 @@ pub fn set_diverted(slot: usize, feature: u8, cids: [u16; 4]) {
     });
 }
 
+/// When a diverted switch button went down, in milliseconds since boot
+/// (never 0); 0 while none is held.
+static SWITCH_HELD_SINCE: AtomicU32 = AtomicU32::new(0);
+/// Holding the switch button this long opens pairing for a new host.
+const LONG_PRESS_MS: u32 = 2000;
+
+/// Called regularly: turns a long hold of a diverted switch button into
+/// "let a new Bluetooth host pair", as holding the dongle's own button does.
+pub fn switch_button_tick() {
+    let since = SWITCH_HELD_SINCE.load(Ordering::Relaxed);
+    let now = embassy_time::Instant::now().as_millis() as u32;
+    if since == 0 || now.wrapping_sub(since) < LONG_PRESS_MS {
+        return;
+    }
+    SWITCH_HELD_SINCE.store(0, Ordering::Relaxed);
+    // The press itself switched hosts straight away: take that back.
+    let origin = RECENT.lock(|r| {
+        let mut r = r.borrow_mut();
+        r.presses = 0;
+        r.order = r.start;
+        r.start[0]
+    });
+    let _ = switch_to(origin);
+    RECENT_CHANGED.signal(());
+    let _ = BLE_CMD.try_send(BleCmd::HostPairing);
+    announce(format_args!("switch button held: open for a new Bluetooth host for 2 minutes"));
+}
+
 /// If `msg` reports diverted buttons that are ours, returns whether one
-/// of them has just been pressed.
-fn diverted_press(slot: usize, msg: &Message) -> Option<bool> {
+/// of them has just been pressed, and whether one is held now.
+fn diverted_press(slot: usize, msg: &Message) -> Option<(bool, bool)> {
     DIVERTED.lock(|d| {
         let d = &mut d.borrow_mut()[slot];
         // Event 0 of the button feature: the controls that are held, two bytes each.
@@ -80,7 +108,7 @@ fn diverted_press(slot: usize, msg: &Message) -> Option<bool> {
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .any(|cid| cid != 0 && d.cids.contains(&cid));
         let was_held = core::mem::replace(&mut d.down, held);
-        (held || was_held).then_some(held && !was_held)
+        (held || was_held).then_some((held && !was_held, held))
     })
 }
 
@@ -122,10 +150,15 @@ pub static BLE_CMD: Channel<M, BleCmd, 4> = Channel::new();
 /// Console output towards the USB serial port and towards Bluetooth.
 pub static CONSOLE_USB: Pipe<M, 4096> = Pipe::new();
 pub static CONSOLE_BLE: Pipe<M, 1024> = Pipe::new();
+/// The configuration stream: the same console, for a program instead of a
+/// person. See "Configuration protocol" in the README.
+pub static CONSOLE_CFG: Pipe<M, 4096> = Pipe::new();
 /// A terminal has the USB serial port open (DTR is set).
 pub static CONSOLE_USB_OPEN: AtomicBool = AtomicBool::new(false);
 /// A Bluetooth host has subscribed to the console.
 pub static CONSOLE_BLE_OPEN: AtomicBool = AtomicBool::new(false);
+/// A configuration tool is connected.
+pub static CONSOLE_CFG_OPEN: AtomicBool = AtomicBool::new(false);
 /// `log on`: print events as they happen.
 pub static LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -250,11 +283,8 @@ pub fn target_ready(target: u8) -> bool {
 }
 
 pub fn target_name(target: u8) -> &'static str {
-    match target {
-        0 => "usb",
-        1 => "ble1",
-        _ => "ble2",
-    }
+    const NAMES: [&str; TARGETS] = ["usb", "ble1", "ble2", "ble3", "ble4"];
+    NAMES.get(target as usize).copied().unwrap_or("?")
 }
 
 /// Delivers reports to the per-host queues.
@@ -354,6 +384,7 @@ pub fn device_gone(slot: usize) {
     ROUTER.lock(|r| r.borrow_mut().clear_device(slot, &mut Outputs));
     HIDPP.lock(|h| h.borrow_mut().set_capable(slot, false));
     set_diverted(slot, 0, [0; 4]);
+    SWITCH_HELD_SINCE.store(0, Ordering::Relaxed);
 }
 
 pub fn device_hidpp(slot: usize, capable: bool) {
@@ -370,12 +401,53 @@ struct Recent {
     last_press_ms: u64,
 }
 
+/// Every host, in slot order.
+const fn slot_order() -> [u8; TARGETS] {
+    let mut order = [0; TARGETS];
+    let mut i = 0;
+    while i < TARGETS {
+        order[i] = i as u8;
+        i += 1;
+    }
+    order
+}
+
 static RECENT: Mutex<M, RefCell<Recent>> = Mutex::new(RefCell::new(Recent {
-    order: [0, 1, 2],
-    start: [0, 1, 2],
+    order: slot_order(),
+    start: slot_order(),
     presses: 0,
     last_press_ms: 0,
 }));
+
+/// The order of use has changed (it is saved a little later).
+pub static RECENT_CHANGED: Signal<M, ()> = Signal::new();
+
+/// Hosts in order of use, most recent first.
+pub fn recent_order() -> [u8; TARGETS] {
+    RECENT.lock(|r| r.borrow().order)
+}
+
+/// Restore the order of use saved before a restart.
+pub fn set_recent_order(mut order: [u8; TARGETS]) {
+    let mut sorted = order;
+    sorted.sort_unstable();
+    if sorted != slot_order() {
+        return;
+    }
+    // Input starts on whichever host is active now.
+    used(&mut order, active_target());
+    RECENT.lock(|r| {
+        let mut r = r.borrow_mut();
+        r.order = order;
+        r.start = order;
+    });
+}
+
+/// The Bluetooth host slot that has gone unused the longest.
+pub fn least_recent_host() -> usize {
+    let order = recent_order();
+    order.iter().rev().find(|t| **t != 0).map_or(0, |t| *t as usize - 1)
+}
 
 /// Presses closer together than this count as one run.
 const QUICK_PRESS_MS: u64 = 400;
@@ -421,6 +493,7 @@ fn switch_press() -> Result<u8, &'static str> {
         r.order = start;
         used(&mut r.order, target);
     });
+    RECENT_CHANGED.signal(());
     Ok(target)
 }
 
@@ -443,6 +516,7 @@ pub fn switch(to: SwitchTo) -> Result<u8, &'static str> {
         used(&mut r.order, target);
         r.presses = 0;
     });
+    RECENT_CHANGED.signal(());
     Ok(target)
 }
 
@@ -488,11 +562,15 @@ pub fn hidpp_from_host(origin: Origin, msg: Message) -> bool {
 
 /// A HID++ message arrived from the device in `slot`.
 pub fn hidpp_from_device(slot: usize, msg: Message) {
-    if let Some(pressed) = diverted_press(slot, &msg) {
+    if let Some((pressed, held)) = diverted_press(slot, &msg) {
         if pressed {
+            let now = embassy_time::Instant::now().as_millis() as u32;
+            SWITCH_HELD_SINCE.store(now.max(1), Ordering::Relaxed);
             if let Err(e) = switch(SwitchTo::Recent) {
                 log(format_args!("switch button: {}", e));
             }
+        } else if !held {
+            SWITCH_HELD_SINCE.store(0, Ordering::Relaxed);
         }
         return;
     }
@@ -529,6 +607,8 @@ pub fn hidpp_from_device(slot: usize, msg: Message) {
 pub enum Console {
     Usb,
     Ble,
+    /// The configuration stream.
+    Config,
     All,
 }
 
@@ -536,14 +616,56 @@ impl Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         // Output is dropped rather than queued when nobody is listening or
         // the reader is too slow: the console must never stall the firmware.
-        if *self != Console::Ble && CONSOLE_USB_OPEN.load(Ordering::Relaxed) {
+        let all = *self == Console::All;
+        if (all || *self == Console::Usb) && CONSOLE_USB_OPEN.load(Ordering::Relaxed) {
             let _ = CONSOLE_USB.try_write(s.as_bytes());
         }
-        if *self != Console::Usb && CONSOLE_BLE_OPEN.load(Ordering::Relaxed) {
+        if (all || *self == Console::Ble) && CONSOLE_BLE_OPEN.load(Ordering::Relaxed) {
             let _ = CONSOLE_BLE.try_write(s.as_bytes());
+        }
+        if (all || *self == Console::Config) && CONSOLE_CFG_OPEN.load(Ordering::Relaxed) {
+            let _ = CONSOLE_CFG.try_write(s.as_bytes());
         }
         Ok(())
     }
+}
+
+/// A string inside a JSON document.
+pub struct Json<'a>(pub &'a str);
+
+impl fmt::Display for Json<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_char('"')?;
+        for c in self.0.chars() {
+            match c {
+                '"' | '\\' => {
+                    f.write_char('\\')?;
+                    f.write_char(c)?;
+                }
+                c if (c as u32) < 0x20 => write!(f, "\\u{:04x}", c as u32)?,
+                c => f.write_char(c)?,
+            }
+        }
+        f.write_char('"')
+    }
+}
+
+/// A Bluetooth address as text.
+pub struct Addr<'a>(pub &'a [u8; 6]);
+
+impl fmt::Display for Addr<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let a = self.0;
+        write!(f, "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", a[5], a[4], a[3], a[2], a[1], a[0])
+    }
+}
+
+/// Send a line of JSON to a connected configuration tool. People reading
+/// a console get the same news as text, from the caller.
+pub fn event(args: fmt::Arguments<'_>) {
+    let mut out = Console::Config;
+    let _ = out.write_fmt(args);
+    let _ = out.write_str("\r\n");
 }
 
 /// Print an event on every console that asked for the live log.

@@ -10,7 +10,8 @@
 
 use core::cell::{Cell, RefCell};
 
-use embassy_futures::join::join4;
+use embassy_futures::join::join5;
+use embassy_futures::select::{select, Either};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::mutex::Mutex;
@@ -22,7 +23,7 @@ use trouble_host::prelude::*;
 use vkm_core::router::Trigger;
 
 use crate::shared::{self, BleCmd, BLE_CMD, MAX_BLE_HOSTS, MAX_DEVICES};
-use crate::store::{ButtonMaps, Key, PeerRecord, Settings, Store};
+use crate::store::{ButtonMaps, Key, PeerRecord, RecentOrder, Settings, Store};
 
 mod buttons;
 mod central;
@@ -32,7 +33,8 @@ pub type Ctrl = nrf_sdc::SoftdeviceController<'static>;
 pub type Pool = DefaultPacketPool;
 
 /// Simultaneous connections: every input device plus every Bluetooth host.
-pub const CONNS: usize = MAX_DEVICES + MAX_BLE_HOSTS;
+/// One more link is kept for a configuration tool that is not a host.
+pub const CONNS: usize = MAX_DEVICES + MAX_BLE_HOSTS + 1;
 const L2CAP_CHANNELS: usize = CONNS * 3;
 const BONDS: usize = CONNS + 1;
 
@@ -96,6 +98,9 @@ pub async fn run(controller: Ctrl, flash: Flash<'static>, address: Address) -> !
         }
     }
     shared::set_trigger(Trigger::from_bytes(store.settings().await.trigger));
+    if let Some(recent) = store.recent().await {
+        shared::set_recent_order(recent.order);
+    }
 
     let ctx = Ctx {
         stack: &stack,
@@ -120,14 +125,47 @@ pub async fn run(controller: Ctrl, flash: Flash<'static>, address: Address) -> !
         }
     };
 
-    join4(
+    join5(
         host,
         central::run(&ctx, stack.central()),
         peripheral::run(&ctx, stack.peripheral()),
         control(&ctx),
+        save_recent(&ctx),
     )
     .await
     .0
+}
+
+/// Remembers the order in which hosts were used, so that "least recently
+/// used" still means something after a restart. Saved a few seconds after
+/// the last switch: a flash write takes radio time, and switches come in runs.
+async fn save_recent(ctx: &Ctx<'_>) -> ! {
+    let mut saved = shared::recent_order();
+    loop {
+        shared::RECENT_CHANGED.wait().await;
+        while let Either::Second(()) = select(Timer::after_secs(5), shared::RECENT_CHANGED.wait()).await {}
+        let order = shared::recent_order();
+        if order != saved {
+            ctx.store.lock().await.save_recent(&RecentOrder { order }).await;
+            saved = order;
+        }
+    }
+}
+
+/// Remove a paired Bluetooth host and drop its connection.
+pub async fn forget_host(ctx: &Ctx<'_>, slot: usize) -> bool {
+    let record = ctx.peers.borrow_mut().hosts[slot].take();
+    let Some(record) = record else {
+        return false;
+    };
+    let _ = ctx.stack.remove_bond_information(record.bond.identity);
+    ctx.store.lock().await.remove(Key::Host(slot)).await;
+    shared::with_status(|s| {
+        s.hosts[slot].paired = false;
+        s.hosts[slot].addr = [0; 6];
+    });
+    ctx.host_kick[slot].signal(());
+    true
 }
 
 /// Handles requests from the console and the button.
@@ -155,19 +193,13 @@ async fn control(ctx: &Ctx<'_>) -> ! {
             }
             BleCmd::ForgetHost { slot } => {
                 let slot = slot as usize;
-                let record = ctx.peers.borrow_mut().hosts[slot].take();
-                match record {
-                    Some(record) => {
-                        let _ = ctx.stack.remove_bond_information(record.bond.identity);
-                        ctx.store.lock().await.remove(Key::Host(slot)).await;
-                        shared::with_status(|s| s.hosts[slot] = Default::default());
-                        ctx.host_kick[slot].signal(());
-                        shared::announce(format_args!(
-                            "host {} forgotten - also remove \"vkm\" from that computer's Bluetooth settings",
-                            slot + 1
-                        ));
-                    }
-                    None => shared::announce(format_args!("host slot {} is empty", slot + 1)),
+                if forget_host(ctx, slot).await {
+                    shared::announce(format_args!(
+                        "host {} forgotten - also remove \"vkm\" from that computer's Bluetooth settings",
+                        slot + 1
+                    ));
+                } else {
+                    shared::announce(format_args!("host slot {} is empty", slot + 1));
                 }
             }
             BleCmd::HostPairing => ctx.host_pairing.signal(()),

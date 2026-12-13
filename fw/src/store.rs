@@ -42,9 +42,18 @@ pub struct ButtonMaps {
 
 impl PostcardValue<'_> for ButtonMaps {}
 
+/// Hosts in order of use, most recent first (`shared::recent_order`).
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct RecentOrder {
+    pub order: [u8; crate::shared::TARGETS],
+}
+
+impl PostcardValue<'_> for RecentOrder {}
+
 #[derive(Clone, Copy)]
 pub enum Key {
     Settings,
+    Recent,
     Device(usize),
     Host(usize),
     /// Button remaps of the device in this slot.
@@ -55,6 +64,7 @@ impl Key {
     fn raw(self) -> u8 {
         match self {
             Key::Settings => 0x01,
+            Key::Recent => 0x02,
             Key::Device(n) => 0x10 + n as u8,
             Key::Host(n) => 0x20 + n as u8,
             Key::Buttons(n) => 0x30 + n as u8,
@@ -113,6 +123,16 @@ impl Store {
     pub async fn save_buttons(&mut self, key: Key, maps: &ButtonMaps) {
         if self.map.store_item(&mut self.buf, &key.raw(), maps).await.is_err() {
             defmt::error!("store: could not write record {=u8:x}", key.raw());
+        }
+    }
+
+    pub async fn recent(&mut self) -> Option<RecentOrder> {
+        self.map.fetch_item::<RecentOrder>(&mut self.buf, &Key::Recent.raw()).await.ok().flatten()
+    }
+
+    pub async fn save_recent(&mut self, recent: &RecentOrder) {
+        if self.map.store_item(&mut self.buf, &Key::Recent.raw(), recent).await.is_err() {
+            defmt::error!("store: could not write the host order");
         }
     }
 

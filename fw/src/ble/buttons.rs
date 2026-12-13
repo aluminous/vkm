@@ -108,7 +108,18 @@ async fn list(slot: usize) -> Result<(), &'static str> {
         let reporting = request(slot, feature, 2, &[info[3], info[4]]).await?;
         let target = u16::from_be_bytes([reporting[6], reporting[7]]);
         let _ = write!(out, "  0x{cid:04x}  {:<10}  ", control_name(cid).unwrap_or(""));
-        if reporting[5] & 0x01 != 0 {
+        let diverted = reporting[5] & 0x01 != 0;
+        shared::event(format_args!(
+            "{{\"type\":\"button\",\"slot\":{},\"cid\":{},\"name\":{},\"remap\":{},\"divert\":{},\"switch\":{},\"target\":{}}}",
+            slot + 1,
+            cid,
+            shared::Json(control_name(cid).unwrap_or("")),
+            remappable,
+            divertable,
+            diverted,
+            if target == cid { 0 } else { target }
+        ));
+        if diverted {
             let _ = out.write_str("switches hosts");
         } else if target != 0 && target != cid {
             let _ = out.write_str("acts as ");
@@ -123,6 +134,7 @@ async fn list(slot: usize) -> Result<(), &'static str> {
         }
         let _ = out.write_str("\r\n");
     }
+    shared::event(format_args!("{{\"type\":\"buttons_end\",\"slot\":{}}}", slot + 1));
     shared::prompt();
     Ok(())
 }

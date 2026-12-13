@@ -9,7 +9,7 @@ use vkm_core::hidpp::{self, Message, Origin};
 use vkm_core::report::HIDPP_LONG_LEN;
 
 use crate::shared::{
-    self, BleCmd, ButtonOp, Console, BLE_CMD, LOG_ENABLED, MAX_BLE_HOSTS, MAX_DEVICES, TARGETS, VERSION,
+    self, Addr, BleCmd, ButtonOp, Console, Json, BLE_CMD, LOG_ENABLED, MAX_BLE_HOSTS, MAX_DEVICES, TARGETS, VERSION,
 };
 
 pub fn banner(out: &mut Console) {
@@ -44,6 +44,7 @@ pub fn execute(mut out: Console, line: &str) {
         Command::Status => {
             status(out);
         }
+        Command::Json => json_status(out),
         Command::DeviceList => devices(out),
         Command::HostList => hosts(out),
         Command::DeviceScan { seconds } => {
@@ -143,6 +144,59 @@ fn status(out: &mut Console) {
     devices(out);
 }
 
+/// Everything `status` shows, as one line of JSON.
+fn json_status(out: &mut Console) {
+    let active = shared::active_target();
+    let mut key: heapless::String<40> = heapless::String::new();
+    match shared::trigger() {
+        Some(trigger) => shared::write_trigger(&mut key, trigger),
+        None => {
+            let _ = key.push_str("none");
+        }
+    }
+    shared::read_status(|s| {
+        let _ = write!(
+            out,
+            "{{\"type\":\"status\",\"version\":{},\"active\":{},\"pairing\":{},\"switch_key\":{},\"hosts\":[",
+            Json(VERSION),
+            active,
+            s.host_pairing,
+            Json(&key)
+        );
+        let _ = write!(out, "{{\"id\":0,\"name\":\"usb\",\"paired\":true,\"connected\":{}}}", s.usb_ready);
+        for (i, h) in s.hosts.iter().enumerate() {
+            let _ = write!(
+                out,
+                ",{{\"id\":{},\"name\":{},\"paired\":{},\"connected\":{},\"addr\":\"{}\",\"interval_us\":{},\"latency\":{}}}",
+                i + 1,
+                Json(shared::target_name(i as u8 + 1)),
+                h.paired,
+                h.connected,
+                Addr(&h.addr),
+                h.interval_us,
+                h.latency
+            );
+        }
+        let _ = out.write_str("],\"devices\":[");
+        for (i, d) in s.devices.iter().enumerate() {
+            let _ = write!(
+                out,
+                "{}{{\"slot\":{},\"paired\":{},\"connected\":{},\"name\":{},\"addr\":\"{}\",\"keyboard\":{},\"mouse\":{},\"hidpp\":{}}}",
+                if i == 0 { "" } else { "," },
+                i + 1,
+                d.paired,
+                d.connected,
+                Json(&d.name),
+                Addr(&d.addr),
+                d.keyboard,
+                d.mouse,
+                d.hidpp
+            );
+        }
+        let _ = out.write_str("]}\r\n");
+    });
+}
+
 fn hosts(out: &mut Console) {
     let active = shared::active_target();
     shared::read_status(|s| {
@@ -167,7 +221,11 @@ fn hosts(out: &mut Console) {
             }
             let _ = out.write_str("\r\n");
         }
-        let _ = write!(out, "   queue overflows: usb {}, ble1 {}, ble2 {}\r\n", s.overflows[0], s.overflows[1], s.overflows[2]);
+        let _ = out.write_str("   queue overflows:");
+        for (target, count) in s.overflows.iter().enumerate() {
+            let _ = write!(out, " {} {}", shared::target_name(target as u8), count);
+        }
+        let _ = out.write_str("\r\n");
         if s.host_pairing {
             let _ = out.write_str("   (open for pairing)\r\n");
         }

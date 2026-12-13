@@ -5,14 +5,14 @@ Rust for the nRF52840 Dongle (PCA10059).
 
 Keyboards and mice pair with the dongle instead of with a computer. The dongle
 then presents itself as a keyboard/mouse to several computers at once: the one
-it is plugged into over USB, and up to two more over Bluetooth LE. Every
+it is plugged into over USB, and up to four more over Bluetooth LE. Every
 connection stays up all the time; switching only changes where reports are
 routed, so it is instant and no computer sees a disconnect.
 
 ```
   BLE keyboard ─┐                         ┌─ USB host      (keyboard + mouse + HID++ + serial console)
   BLE mouse    ─┼─►  vkm (nRF52840)  ─────┼─ BLE host 1    (HID over GATT)
-  (up to 3)    ─┘     router/switch       └─ BLE host 2
+  (up to 3)    ─┘     router/switch       └─ BLE hosts 2-4
 ```
 
 ## Status
@@ -145,13 +145,17 @@ First-time setup:
    One press goes to the host used before the current one; a second press
    within 0.4 s goes on to the one before that. The first press switches
    straight away, so there is no wait for a possible second one.
+   Holding the dongle's button, or a trackball button set up with
+   `button map … switch`, for two seconds lets a new Bluetooth host pair for
+   two minutes (same as `host pair`). If all four host slots are taken, the new
+   host replaces the one that has gone unused the longest.
 
 | Command | |
 | --- | --- |
 | `status` | active host, switch key, hosts, devices |
 | `device scan [seconds]` / `pair <n>` / `list` / `forget <slot>` | keyboards and mice |
 | `host pair` / `list` / `forget <slot>` | Bluetooth hosts |
-| `switch [recent\|next\|usb\|ble1\|ble2]` | choose where input goes; `recent` is what the button does |
+| `switch [recent\|next\|usb\|ble1…ble4]` | choose where input goes; `recent` is what the button does |
 | `hotkey record` / `clear` / `show` | the switch key |
 | `button list <slot>` / `map <slot> <button> <as>` / `clear <slot> <button>` | remap a Logitech device's buttons (HID++): `button map 1 dpi middle` makes one button act as another, `button map 1 dpi switch` makes it switch hosts without giving up another button; stored and sent again on every connect |
 | `hidpp ping <slot>` / `send <slot> <hex…>` | HID++ diagnostics |
@@ -161,9 +165,42 @@ First-time setup:
 The same console is available over Bluetooth to a paired host, as a
 Nordic-UART-style service that BLE terminal apps understand.
 
-LEDs: green = input goes to USB, blue = Bluetooth host 1, red = Bluetooth
-host 2; blinking = that host is not connected; fast blue blink = open for a new
+LEDs: the single green LED = input goes to USB; on the colour LED, Bluetooth
+host 1 = blue, 2 = red, 3 = green, 4 = purple; blinking = that host is not connected; fast blue blink = open for a new
 Bluetooth host.
+
+## Web configurator
+
+<https://aluminous.github.io/vkm/> configures the dongle from a browser with
+Web Bluetooth (Chrome or Edge on a computer or Android): hosts, keyboards and
+mice, the switch key, Logitech button actions, and a console. The page is
+[docs/index.html](docs/index.html).
+
+The computer or phone running the page does not have to be one of the dongle's
+hosts and does not become one. Because of that the dongle needs to be told to
+let it in: hold the dongle's button (or a trackball switch button) for two
+seconds, which opens it for two minutes. A paired host can use the page at any
+time.
+
+### Configuration protocol
+
+The page talks to the dongle over a plain stream of text lines, so the same
+protocol can be carried by anything that moves bytes both ways (Bluetooth
+today; USB serial or HID later without changing it):
+
+- **To the dongle:** console commands, one per line (`switch ble1`,
+  `device scan 8`, `button map 1 dpi switch`, …). `help` lists them.
+- **From the dongle:** lines of text for a person, and lines of JSON for a
+  program. A JSON line starts with `{` and has a `type`:
+  - `status` — the answer to the `json` command: version, active host,
+    whether pairing is open, the switch key, every host and device slot.
+  - `found` (one per device) and `scan_end` — results of `device scan`.
+  - `button` (one per control) and `buttons_end` — results of `button list`.
+
+Over Bluetooth the stream is a GATT service, `8a1f0001-3c5e-4b7a-9d2e-766b6d636667`:
+write to characteristic `8a1f0002-…` and subscribe to `8a1f0003-…`. Writes and
+notifications are arbitrary pieces of the stream; lines are split on newlines.
+The `json` command also works on the serial console.
 
 ## How it behaves
 
@@ -211,7 +248,7 @@ Things learned on the first boots, then assumptions still untested:
 - USB assumes bus power is always present (the dongle has no other supply).
   Powered from a probe alone, the USB side simply never comes up.
 - Connection intervals: devices are asked for 7.5–11.25 ms. With three
-  devices and two hosts the controller may need longer intervals or shorter
+  devices and four hosts the controller may need longer intervals or shorter
   event lengths to schedule everything.
 - Hi-res scrolling and other vendor features only work through HID++ software
   on the host; the plain mouse report carries ordinary wheel steps.
