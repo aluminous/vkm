@@ -136,12 +136,18 @@ fn connect_params() -> RequestedConnParams {
 
 pub async fn run<'a>(ctx: &'a Ctx<'a>, mut central: Central<'a, Ctrl, Pool>) -> ! {
     let queues: [ConnQueue<'a>; MAX_DEVICES] = [const { Channel::new() }; MAX_DEVICES];
-    let mut slot = 0;
-    let slots = queues.each_ref().map(|queue| {
-        slot += 1;
-        device_slot(ctx, slot - 1, queue)
+    let queues = &queues;
+    let central = &mut central;
+    let mut all = core::mem::MaybeUninit::uninit();
+    let all = super::emplace(&mut all, || {
+        let mut slot = 0;
+        let slots = queues.each_ref().map(|queue| {
+            slot += 1;
+            device_slot(ctx, slot - 1, queue)
+        });
+        join(manager(ctx, central, queues), join_array(slots))
     });
-    join(manager(ctx, &mut central, &queues), join_array(slots)).await.0
+    all.await.0
 }
 
 /// Owns the central: reconnects paired devices, and runs scans and new

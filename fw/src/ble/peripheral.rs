@@ -130,8 +130,12 @@ pub async fn run<'a>(ctx: &'a Ctx<'a>, peripheral: Peripheral<'a, Ctrl, Pool>) -
     let advertising: Advertising<'a> = Mutex::new(peripheral);
     // One worker per host slot, so that many hosts can be connected at
     // once, and one more for a configuration tool that is not a host.
-    let workers = [(); MAX_BLE_HOSTS + 1].map(|()| worker(ctx, &server, &advertising));
-    join(join_array(workers), pairing_window(ctx)).await.1
+    let mut all = core::mem::MaybeUninit::uninit();
+    let all = super::emplace(&mut all, || {
+        let workers = [(); MAX_BLE_HOSTS + 1].map(|()| worker(ctx, &server, &advertising));
+        join(join_array(workers), pairing_window(ctx))
+    });
+    all.await.1
 }
 
 /// `host pair` opens the door to new hosts for a while.

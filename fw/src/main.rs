@@ -96,6 +96,7 @@ async fn main(spawner: Spawner) {
             (0x4000_0400 as *mut u32).write_volatile(reasons);
         }
     }
+    paint_stack();
     shared::trace(format_args!("--- started, reset reasons {:#x} ---", shared::RESET_REASONS.load(core::sync::atomic::Ordering::Relaxed)));
     if !cfg!(feature = "bringup") {
         // A hang ends in a restart instead of a dead dongle.
@@ -305,17 +306,71 @@ mod watchdog {
     }
 }
 
+extern "C" {
+    static mut __sheap: u32;
+}
+const STACK_PAINT: u32 = 0xA5A5_5A5A;
+
+/// Fill the unused stack with a pattern, so that `stack_free` can tell
+/// how far the stack has ever reached.
+fn paint_stack() {
+    let here = cortex_m::register::msp::read() as usize - 256;
+    // SAFETY: the memory between the end of static data and the stack
+    // pointer (less a margin) is unused.
+    unsafe {
+        let mut at = core::ptr::addr_of_mut!(__sheap);
+        while (at as usize) < here {
+            at.write_volatile(STACK_PAINT);
+            at = at.add(1);
+        }
+    }
+}
+
+/// Bytes of stack never used since start-up.
+pub fn stack_free() -> usize {
+    // SAFETY: reads only.
+    unsafe {
+        // The very first word is written by something at start-up.
+        let start = core::ptr::addr_of_mut!(__sheap).add(1);
+        let mut at = start;
+        while (at as usize) < 0x2003_FFC0 && at.read_volatile() == STACK_PAINT {
+            at = at.add(1);
+        }
+        at as usize - start as usize
+    }
+}
+
 pub fn feed_watchdog() {
     watchdog::feed();
 }
 
 #[cortex_m_rt::exception]
 unsafe fn HardFault(frame: &cortex_m_rt::ExceptionFrame) -> ! {
+    // The return addresses still on the stack say who was calling whom.
+    let mut callers: heapless::String<180> = heapless::String::new();
+    let stack = (frame as *const cortex_m_rt::ExceptionFrame as *const u32).add(8);
+    let mut i = 0;
+    while i < 200 && (stack.add(i) as usize) < 0x2004_0000 {
+        let word = stack.add(i).read_volatile();
+        if word & 1 == 1 && (0x1000..0x000D_D000).contains(&word) {
+            use core::fmt::Write;
+            if write!(callers, " {:x}", word).is_err() {
+                break;
+            }
+        }
+        i += 1;
+    }
     crash::record(format_args!(
-        "stage {}: hard fault at pc {:#010x}, lr {:#010x}",
+        "stage {}: hard fault sp {:#x} cfsr {:#x} bfar {:#x} at pc {:#010x}, lr {:#010x}, r0 {:#x} r1 {:#x}, stack:{}",
         crash::stage(),
+        frame as *const cortex_m_rt::ExceptionFrame as usize,
+        (0xE000_ED28 as *const u32).read_volatile(),
+        (0xE000_ED38 as *const u32).read_volatile(),
         frame.pc(),
-        frame.lr()
+        frame.lr(),
+        frame.r0(),
+        frame.r1(),
+        callers
     ));
     restart()
 }

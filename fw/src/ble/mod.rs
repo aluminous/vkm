@@ -61,58 +61,65 @@ pub struct Ctx<'a> {
 
 pub async fn run(controller: Ctrl, flash: Flash<'static>, address: Address) -> ! {
     static RESOURCES: StaticCell<HostResources<Pool, CONNS, L2CAP_CHANNELS, 1, BONDS>> = StaticCell::new();
-    let stack = trouble_host::new(controller, RESOURCES.init(HostResources::new()))
-        .set_random_address(address)
-        .set_io_capabilities(IoCapabilities::NoInputNoOutput)
-        .build();
+    let mut stack = core::mem::MaybeUninit::uninit();
+    let stack = emplace(&mut stack, || {
+        trouble_host::new(controller, RESOURCES.init(HostResources::new()))
+            .set_random_address(address)
+            .set_io_capabilities(IoCapabilities::NoInputNoOutput)
+            .build()
+    });
+    let stack = &*stack;
 
-    // Restore pairings and settings.
-    let mut store = Store::new(flash);
-    let mut peers = Peers::default();
-    let mut buttons: [ButtonMaps; MAX_DEVICES] = Default::default();
-    for slot in 0..MAX_DEVICES {
-        buttons[slot] = store.buttons(Key::Buttons(slot)).await;
-        if let Some(record) = store.peer(Key::Device(slot)).await {
-            if stack.add_bond_information(record.bond.clone()).is_err() {
-                defmt::warn!("could not restore the pairing of device {}", slot + 1);
-            }
-            shared::with_status(|s| {
-                let d = &mut s.devices[slot];
-                d.paired = true;
-                d.name = record.name.clone();
-                d.addr = record.addr.addr.into_inner();
-            });
-            peers.devices[slot] = Some(record);
-        }
-    }
-    for slot in 0..MAX_BLE_HOSTS {
-        if let Some(record) = store.peer(Key::Host(slot)).await {
-            if stack.add_bond_information(record.bond.clone()).is_err() {
-                defmt::warn!("could not restore the pairing of host {}", slot + 1);
-            }
-            shared::with_status(|s| {
-                s.hosts[slot].paired = true;
-                s.hosts[slot].addr = record.bond.identity.addr.addr.into_inner();
-            });
-            peers.hosts[slot] = Some(record);
-        }
-    }
-    shared::set_trigger(Trigger::from_bytes(store.settings().await.trigger));
-    if let Some(recent) = store.recent().await {
-        shared::set_recent_order(recent.order);
-    }
-
-    let ctx = Ctx {
-        stack: &stack,
-        store: Mutex::new(store),
-        peers: RefCell::new(peers),
-        buttons: RefCell::new(buttons),
+    let mut ctx = core::mem::MaybeUninit::uninit();
+    let ctx = emplace(&mut ctx, || Ctx {
+        stack,
+        store: Mutex::new(Store::new(flash)),
+        peers: RefCell::new(Peers::default()),
+        buttons: RefCell::new(Default::default()),
         device_busy: [const { Cell::new(false) }; MAX_DEVICES],
         device_kick: [const { Signal::new() }; MAX_DEVICES],
         host_kick: [const { Signal::new() }; MAX_BLE_HOSTS],
         central_cmd: Channel::new(),
         host_pairing: Signal::new(),
-    };
+    });
+    let ctx = &*ctx;
+
+    // Restore pairings and settings.
+    {
+        let mut store = ctx.store.lock().await;
+        for slot in 0..MAX_DEVICES {
+            let maps = store.buttons(Key::Buttons(slot)).await;
+            ctx.buttons.borrow_mut()[slot] = maps;
+            if let Some(record) = store.peer(Key::Device(slot)).await {
+                if stack.add_bond_information(record.bond.clone()).is_err() {
+                    defmt::warn!("could not restore the pairing of device {}", slot + 1);
+                }
+                shared::with_status(|s| {
+                    let d = &mut s.devices[slot];
+                    d.paired = true;
+                    d.name = record.name.clone();
+                    d.addr = record.addr.addr.into_inner();
+                });
+                ctx.peers.borrow_mut().devices[slot] = Some(record);
+            }
+        }
+        for slot in 0..MAX_BLE_HOSTS {
+            if let Some(record) = store.peer(Key::Host(slot)).await {
+                if stack.add_bond_information(record.bond.clone()).is_err() {
+                    defmt::warn!("could not restore the pairing of host {}", slot + 1);
+                }
+                shared::with_status(|s| {
+                    s.hosts[slot].paired = true;
+                    s.hosts[slot].addr = record.bond.identity.addr.addr.into_inner();
+                });
+                ctx.peers.borrow_mut().hosts[slot] = Some(record);
+            }
+        }
+        shared::set_trigger(Trigger::from_bytes(store.settings().await.trigger));
+        if let Some(recent) = store.recent().await {
+            shared::set_recent_order(recent.order);
+        }
+    }
 
     let mut runner = stack.runner();
     let handler = central::ScanHandler;
@@ -125,15 +132,34 @@ pub async fn run(controller: Ctrl, flash: Flash<'static>, address: Address) -> !
         }
     };
 
-    join5(
-        host,
-        central::run(&ctx, stack.central()),
-        peripheral::run(&ctx, stack.peripheral()),
-        control(&ctx),
-        save_recent(&ctx),
-    )
-    .await
-    .0
+    let mut all = core::mem::MaybeUninit::uninit();
+    let all = emplace(&mut all, || {
+        join5(
+            host,
+            central::run(ctx, stack.central()),
+            peripheral::run(ctx, stack.peripheral()),
+            control(ctx),
+            save_recent(ctx),
+        )
+    });
+    all.await.0
+}
+
+/// Builds a large future where it will stay.
+///
+/// Written out in the async function that awaits it, a future of tens of
+/// kilobytes is first assembled on the stack, and the room for that is
+/// taken from the stack on every later poll of that function too. Two such
+/// functions nested used up nearly all of it. Here the room is only needed
+/// during this one call.
+///
+/// The slot must be a local of the calling async function, so that it does
+/// not move afterwards. The future is never dropped; the callers run for
+/// as long as the firmware does.
+#[inline(never)]
+pub(crate) fn emplace<F>(slot: &mut core::mem::MaybeUninit<F>, make: impl FnOnce() -> F) -> core::pin::Pin<&mut F> {
+    // SAFETY: see above - the slot stays where it is.
+    unsafe { core::pin::Pin::new_unchecked(slot.write(make())) }
 }
 
 /// Remembers the order in which hosts were used, so that "least recently

@@ -153,6 +153,7 @@ fn status(out: &mut Console) {
         }
     }
     let _ = write!(out, " (0x{:x})\r\n", reasons);
+    let _ = write!(out, "stack: {} bytes never used\r\n", crate::stack_free());
     shared::read_trace(|t| {
         if !t.is_empty() {
             let _ = out.write_str("recent host-side connections (time in 0.1 s):\r\n");
