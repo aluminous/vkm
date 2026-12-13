@@ -165,9 +165,11 @@ First-time setup:
 The same console is available over Bluetooth to a paired host, as a
 Nordic-UART-style service that BLE terminal apps understand.
 
-LEDs: the single green LED = input goes to USB; on the colour LED, Bluetooth
-host 1 = blue, 2 = red, 3 = green, 4 = purple; blinking = that host is not connected; fast blue blink = open for a new
-Bluetooth host.
+LEDs: dark most of the time. A one-second pulse shows where input goes, after
+a switch or when the host in use connects: the single green LED for USB, the
+colour LED for a Bluetooth host (1 = blue, 2 = red, 3 = green, 4 = purple). A
+Bluetooth host that is selected but not connected blinks slowly. Fast blue
+blink = open for a new Bluetooth host.
 
 ## Web configurator
 

@@ -33,12 +33,17 @@ fn set(led: &mut Output<'static>, on: bool) {
 
 const TICK_MS: u32 = 10;
 const LONG_PRESS_TICKS: u32 = 2000 / TICK_MS;
+/// How long the LED of a host lights when input starts going to it.
+const PULSE_TICKS: u32 = 1000 / TICK_MS;
 
 #[embassy_executor::task]
 pub async fn task(button: Input<'static>, mut leds: Leds) -> ! {
     let mut ticker = Ticker::every(Duration::from_millis(TICK_MS as u64));
     let mut held = 0u32;
     let mut tick = 0u32;
+    // Ticks left of the pulse that shows where input goes.
+    let mut pulse = 0u32;
+    let mut shown = (u8::MAX, false);
     loop {
         ticker.next().await;
         tick = tick.wrapping_add(1);
@@ -69,10 +74,22 @@ pub async fn task(button: Input<'static>, mut leds: Leds) -> ! {
             held = 0;
         }
 
+        // The LEDs are dark most of the time. One pulse in the host's colour
+        // says that input now reaches it: after a switch, or when the host
+        // being used connects. Green LED = USB; colour LED = Bluetooth host
+        // 1 blue, 2 red, 3 green, 4 purple.
         let active = shared::active_target();
         let (ready, pairing) = (shared::target_ready(active), shared::read_status(|s| s.host_pairing));
-        // Solid when the active host is connected, a slow blink otherwise.
-        let lit = ready || (tick / 50) % 2 == 0;
+        if (active, ready) != shown && (ready || active != shown.0) {
+            pulse = PULSE_TICKS;
+        }
+        shown = (active, ready);
+        pulse = pulse.saturating_sub(1);
+        // A Bluetooth host that was chosen but is not connected keeps
+        // blinking slowly: input is going nowhere. USB without a computer
+        // (a charger) stays dark.
+        let lost = active != 0 && !ready && (tick / 50) % 2 == 0;
+        let lit = pulse > 0 || lost;
         let fast = (tick / 10) % 2 == 0;
         set(&mut leds.usb, active == 0 && lit);
         set(&mut leds.green, active == 3 && lit);
