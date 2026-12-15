@@ -27,9 +27,9 @@ use crate::shared::{
 use crate::store::{Key, PeerRecord, CCCD_MAX};
 
 /// Name computers see when pairing.
-const NAME: &str = "vkm";
+const NAME: &str = "VKM Input Device";
 /// The name of the dongle's second identity, which only offers set-up.
-const SETUP_NAME: &str = "vkm setup";
+const SETUP_NAME: &str = "VKM Configurator";
 /// The configuration service's UUID as it goes into an advertisement.
 const CONFIG_UUID_LE: [u8; 16] = 0x8a1f0001_3c5e_4b7a_9d2e_766b6d636667_u128.to_le_bytes();
 /// The configuration stream belongs to the connection that last wrote to
@@ -164,7 +164,7 @@ async fn worker<'a>(ctx: &'a Ctx<'a>, server: &Server<'_>, advertising: &Adverti
             let mut peripheral = advertising.lock().await;
             // While pairing is open the dongle shows itself twice: as the
             // keyboard and mouse that hosts pair with, and under a second
-            // address as "vkm setup". A phone that is already a host then
+            // address as "VKM Configurator". A phone that is already a host then
             // reaches the configuration service over a link of its own.
             // (Chrome on Android cannot use the service on the link that
             // Android's own keyboard handling is using.)

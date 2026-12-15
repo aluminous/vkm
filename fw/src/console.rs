@@ -67,7 +67,7 @@ pub fn execute(mut out: Console, line: &str) {
             }
         }
         Command::HostPair => {
-            let _ = out.write_str("open for pairing for 2 minutes: look for \"vkm\" in the computer's Bluetooth settings\r\n");
+            let _ = out.write_str("open for pairing for 2 minutes: look for \"VKM Input Device\" in the computer's Bluetooth settings\r\n");
             ble(out, BleCmd::HostPairing);
         }
         Command::Switch(to) => match shared::switch(to) {

@@ -151,7 +151,7 @@ First-time setup:
    `device pair <n>`. A keyboard asks you to type a passkey shown on the
    console; a mouse just pairs. Up to three devices.
 2. The USB host works immediately. For a Bluetooth host, run `host pair` (or
-   hold the dongle's button for two seconds) and pick "vkm" in that computer's
+   hold the dongle's button for two seconds) and pick "VKM Input Device" in that computer's
    Bluetooth settings. Up to two.
 3. `hotkey record`, then press the key combination, extra mouse button or
    media key that should switch hosts. The dongle's button always switches too.
@@ -192,19 +192,19 @@ mice, the switch key, Logitech button actions, and a console. The page is
 The computer or phone running the page does not have to be one of the dongle's
 hosts and does not become one. Because of that the dongle needs to be told to
 let it in: hold the dongle's button (or a trackball switch button) for two
-seconds, which opens it for two minutes, and pick "vkm setup" in the browser's
+seconds, which opens it for two minutes, and pick "VKM Configurator" in the browser's
 list.
 
-"vkm setup" is a second identity: while the dongle is open for pairing it
-shows itself both as "vkm", the keyboard and mouse that hosts pair with, and
-under another Bluetooth address as "vkm setup", which only serves the page
+"VKM Configurator" is a second identity: while the dongle is open for pairing it
+shows itself both as "VKM Input Device", the keyboard and mouse that hosts pair with, and
+under another Bluetooth address as "VKM Configurator", which only serves the page
 and cannot be paired with. A phone or computer that is already a host
 gets a separate connection for the page that way. That matters on Android,
 where Chrome cannot use the configuration service over the connection that
 Android's own keyboard handling is using. A computer that is a paired host can
-also pick "vkm" at any time, without the button; on a Mac that is quicker,
+also pick "VKM Input Device" at any time, without the button; on a Mac that is quicker,
 because macOS takes about half a minute over a first connection to
-"vkm setup".
+"VKM Configurator".
 
 ### Configuration protocol
 
@@ -229,7 +229,7 @@ The `json` command also works on the serial console.
 When a firmware update adds or removes a Bluetooth service, a host that is
 already paired keeps using the list of services it remembers, and the page
 fails with "handle is invalid" or "service not found" there. Turning that
-host's Bluetooth off and on may refresh it; otherwise forget "vkm" on the host
+host's Bluetooth off and on may refresh it; otherwise forget "VKM Input Device" on the host
 and pair again. (The dongle does not yet announce such changes.)
 
 ## How it behaves

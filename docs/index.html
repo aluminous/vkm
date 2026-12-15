@@ -80,11 +80,11 @@
     <p class="note">
       Hold the dongle's button, or your switch button, for two seconds. The dongle's blue light
       blinks quickly and it accepts this page for the next two minutes. Then press Connect and pick
-      "vkm setup".
+      "VKM Configurator".
     </p>
     <p class="note">
-      A computer that is already one of the dongle's hosts can skip the button and pick "vkm".
-      On an Android phone always pick "vkm setup".
+      A computer that is already one of the dongle's hosts can skip the button and pick "VKM Input Device".
+      On an Android phone always pick "VKM Configurator".
     </p>
     <p class="note">
       This page only configures the dongle. Connecting it does not make this computer or phone
@@ -100,7 +100,7 @@
         <button id="pair-host">Pair a new host</button>
       </div>
       <p class="note" id="pairing-note" hidden>
-        Open for pairing: choose "vkm" in the new computer's Bluetooth settings within two minutes.
+        Open for pairing: choose "VKM Input Device" in the new computer's Bluetooth settings within two minutes.
         If all four slots are taken, the host unused the longest is replaced.
       </p>
     </section>
@@ -176,10 +176,11 @@ class BluetoothTransport {
 
   async connect() {
     this.device = await navigator.bluetooth.requestDevice({
-      // "vkm setup" is the dongle's set-up identity, on the air while it
+      // "VKM Configurator" is the dongle's set-up identity, on the air while it
       // is open for pairing. A computer that is already one of its hosts
-      // also finds it as "vkm", through the connection it has.
-      filters: [{ name: "vkm setup" }, { services: [BluetoothTransport.SERVICE] }],
+      // also finds it as "VKM Input Device", through the connection it has.
+      // Firmware from before the rename calls itself "vkm setup".
+      filters: [{ name: "VKM Configurator" }, { name: "vkm setup" }, { services: [BluetoothTransport.SERVICE] }],
       optionalServices: [BluetoothTransport.SERVICE],
     });
     this.device.addEventListener("gattserverdisconnected", () => this.onClose());
@@ -324,7 +325,7 @@ function renderStatus() {
       row.append(el("button", {
         className: "danger",
         onclick: () => {
-          if (confirm("Forget Bluetooth host " + h.id + "? Also remove \"vkm\" from that computer's Bluetooth settings.")) {
+          if (confirm("Forget Bluetooth host " + h.id + "? Also remove \"VKM Input Device\" from that computer's Bluetooth settings.")) {
             send("host forget " + h.id);
           }
         },
@@ -462,11 +463,11 @@ $("connect").onclick = async () => {
     $("state").textContent = "Not connected";
     let why = "Failed while " + transport.step + ": " + e.message;
     if (transport.step.startsWith("finding")) {
-      why += " If this computer is one of the dongle's hosts, it may be remembering the dongle from before this feature existed: turn its Bluetooth off and on, and if that does not help, forget \"vkm\" there and pair it again.";
+      why += " If this computer is one of the dongle's hosts, it may be remembering the dongle from before this feature existed: turn its Bluetooth off and on, and if that does not help, forget \"VKM Input Device\" there and pair it again.";
     } else if (transport.step === "connecting") {
       why += " Hold the dongle's button for two seconds to let this page in, then try again.";
     } else if (transport.step === "subscribing") {
-      why += " Android does this on a phone that is also one of the dongle's hosts, when \"vkm\" is picked. Hold the dongle's button for two seconds and pick \"vkm setup\" instead.";
+      why += " Android does this on a phone that is also one of the dongle's hosts, when \"VKM Input Device\" is picked. Hold the dongle's button for two seconds and pick \"VKM Configurator\" instead.";
     }
     $("problem").textContent = why;
     $("problem").hidden = false;

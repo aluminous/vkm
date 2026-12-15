@@ -123,8 +123,8 @@ pub fn start(spawner: Spawner, driver: UsbDriver, serial: &'static str, console:
         config.device_protocol = 0;
         config.composite_with_iads = false;
     }
-    config.manufacturer = Some("vkm");
-    config.product = Some("vkm keyboard/mouse switch");
+    config.manufacturer = Some("VKM");
+    config.product = Some("VKM Input Device");
     config.serial_number = Some(serial);
     config.max_power = 100;
     config.max_packet_size_0 = 64;

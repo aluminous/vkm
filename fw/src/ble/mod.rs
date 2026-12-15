@@ -231,7 +231,7 @@ async fn control(ctx: &Ctx<'_>) -> ! {
                 let slot = slot as usize;
                 if forget_host(ctx, slot).await {
                     shared::announce(format_args!(
-                        "host {} forgotten - also remove \"vkm\" from that computer's Bluetooth settings",
+                        "host {} forgotten - also remove \"VKM Input Device\" from that computer's Bluetooth settings",
                         slot + 1
                     ));
                 } else {
