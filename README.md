@@ -21,7 +21,9 @@ routed, so it is instant and no computer sees a disconnect.
 with a Logitech MX Ergo, a Bluetooth LE keyboard, the USB host and one
 Bluetooth host: pairing, input relay, switching by button, console and a
 diverted trackball button, button remapping over HID++, and reflashing through
-Nordic's USB bootloader. Not yet exercised: relaying HID++ to software on a
+Nordic's USB bootloader. Not yet tried on the
+dongle: hotkeys other than a single switch key, diverted buttons reaching hosts,
+keep-awake, the radio settings, relaying HID++ to software on a
 host, and the least-recently-used replacement of a Bluetooth host. The hardware-independent logic (`core/`) is
 unit tested. See [Bring-up notes](#bring-up-notes).
 
@@ -32,7 +34,7 @@ keyboards and mice that only speak Classic cannot be used.
 
 | Path | What |
 | --- | --- |
-| `core/` | `no_std` logic, tested on the host: HID report descriptor parser, input router (merging, switching, switch key), HID++ relay bookkeeping, console (line editor, tab completion, command grammar) |
+| `core/` | `no_std` logic, tested on the host: HID report descriptor parser, input router (merging, switching), hotkeys, HID++ relay bookkeeping, console (line editor, tab completion, command grammar) |
 | `fw/` | The firmware: Embassy, Nordic SoftDevice Controller (`nrf-sdc`), TrouBLE host |
 | `fw/src/usb.rs` | USB composite device |
 | `fw/src/ble/central.rs` | Scanning, pairing and relaying keyboards/mice |
@@ -152,25 +154,28 @@ First-time setup:
    console; a mouse just pairs. Up to three devices.
 2. The USB host works immediately. For a Bluetooth host, run `host pair` (or
    hold the dongle's button for two seconds) and pick "VKM Input Device" in that computer's
-   Bluetooth settings. Up to two.
-3. `hotkey record`, then press the key combination, extra mouse button or
-   media key that should switch hosts. The dongle's button always switches too.
-   One press goes to the host used before the current one; a second press
-   within 0.4 s goes on to the one before that. The first press switches
-   straight away, so there is no wait for a possible second one.
-   Holding the dongle's button, or a trackball button set up with
-   `button map … switch`, for two seconds lets a new Bluetooth host pair for
-   two minutes (same as `host pair`). If all four host slots are taken, the new
+   Bluetooth settings. Up to four.
+3. `hotkey record recent`, then press the key, button or combination that
+   should switch hosts (see [Hotkeys](#hotkeys)). The dongle's button always
+   switches too. One press goes to the host used before the current one; a
+   second press within 0.4 s goes on to the one before that. The first press
+   switches straight away, so there is no wait for a possible second one.
+   Holding the dongle's button for two seconds lets a new Bluetooth host pair
+   for two minutes (same as `host pair`); so does holding a diverted trackball
+   button whose hotkey is `recent`. If all four host slots are taken, the new
    host replaces the one that has gone unused the longest.
 
 | Command | |
 | --- | --- |
-| `status` | active host, switch key, hosts, devices |
+| `status` | active host, hotkeys, hosts, devices |
 | `device scan [seconds]` / `pair <n>` / `list` / `forget <slot>` | keyboards and mice |
 | `host pair` / `list` / `forget <slot>` | Bluetooth hosts |
 | `switch [recent\|next\|usb\|ble1…ble4]` | choose where input goes; `recent` is what the button does |
-| `hotkey record` / `clear` / `show` | the switch key |
-| `button list <slot>` / `map <slot> <button> <as>` / `clear <slot> <button>` | remap a Logitech device's buttons (HID++): `button map 1 dpi middle` makes one button act as another, `button map 1 dpi switch` makes it switch hosts without giving up another button; stored and sent again on every connect |
+| `hotkey record <action>` / `list` / `set <n> <action>` / `clear <n>` / `cancel` | hotkeys; actions are `recent`, `next`, `usb`, `ble1`…`ble4` and `awake` (keep-awake on or off) |
+| `awake off\|active\|inactive\|all` / `every <seconds>` | keep computers awake |
+| `button list <slot>` / `map <slot> <button> <as>` / `clear <slot> <button>` | remap a Logitech device's buttons (HID++): `button map 1 dpi middle` makes one button act as another; stored and sent again on every connect |
+| `button divert <slot> <button> [output]` | make such a button usable in hotkeys, and choose what hosts see of it; `button map 1 dpi switch` diverts it and adds the hotkey in one go |
+| `radio measure [seconds]` / `slot <microseconds>` / `rhythm [on\|off]` | timing of the links, see [Radio time](#radio-time) |
 | `hidpp ping <slot>` / `send <slot> <hex…>` | HID++ diagnostics |
 | `log on\|off` | live event log |
 | `console usb [on\|off]` | whether USB offers the serial console; changing it restarts the dongle |
@@ -182,16 +187,50 @@ colour LED for a Bluetooth host (1 = blue, 2 = red, 3 = green, 4 = purple). A
 Bluetooth host that is selected but not connected blinks slowly. Fast blue
 blink = open for a new Bluetooth host.
 
+Two white flashes: keep-awake was turned on with its hotkey; one: off.
+
+### Hotkeys
+
+There are eight. Each is a key, modifier, mouse button, media key or diverted
+Logitech button, or a combination of up to three of them plus modifiers,
+pressed once or twice in quick succession.
+
+Input is never held back to see whether a hotkey is coming, so:
+
+- Only the press that completes a hotkey is kept from the host. The first tap
+  of a double-tap and the first button of a combination get there: left and
+  right button together is first a left click.
+- A modifier by itself (`right ctrl`) works when it is tapped: pressed for less
+  than 0.6 s with nothing else used meanwhile. The host sees it go down and up
+  as it happens, and it keeps working in shortcuts.
+- If one press completes several hotkeys, the one that asks for the most wins.
+
+A key needs exactly the modifiers it was recorded with. A mouse button or media
+key recorded without modifiers works whatever modifiers are held. The left or
+right mouse button alone is refused.
+
+Some buttons, such as a trackball's DPI button, send hosts nothing. `button
+divert` makes them usable in hotkeys, and hosts see them as a key of your
+choice, by default the first unused one from F13 on. A button that completes a
+hotkey by itself is not sent as well.
+
+### Keep-awake
+
+A computer that has received nothing from the dongle for about a minute gets a
+random pointer movement of a few pixels and back. `active` does this for the
+host in use, `inactive` for the other connected hosts. Such a computer may not
+lock its screen either.
+
 ## Web configurator
 
 <https://aluminous.github.io/vkm/> configures the dongle from a browser with
 Web Bluetooth (Chrome or Edge on a computer or Android): hosts, keyboards and
-mice, the switch key, Logitech button actions, and a console. The page is
+mice, hotkeys, Logitech button actions, keep-awake, and a console. The page is
 [docs/index.html](docs/index.html).
 
 The computer or phone running the page does not have to be one of the dongle's
 hosts and does not become one. Because of that the dongle needs to be told to
-let it in: hold the dongle's button (or a trackball switch button) for two
+let it in: hold the dongle's button (or a diverted one with the hotkey `recent`) for two
 seconds, which opens it for two minutes, and pick "VKM Configurator" in the browser's
 list.
 
@@ -213,13 +252,15 @@ protocol can be carried by anything that moves bytes both ways (Bluetooth
 today; USB serial or HID later without changing it):
 
 - **To the dongle:** console commands, one per line (`switch ble1`,
-  `device scan 8`, `button map 1 dpi switch`, …). `help` lists them.
+  `device scan 8`, `button divert 1 dpi`, …). `help` lists them.
 - **From the dongle:** lines of text for a person, and lines of JSON for a
   program. A JSON line starts with `{` and has a `type`:
   - `status` — the answer to the `json` command: version, active host,
-    whether pairing is open, the switch key, every host and device slot.
+    whether pairing is open, every host and device slot, hotkeys, keep-awake
+    and radio settings.
   - `found` (one per device) and `scan_end` — results of `device scan`.
   - `button` (one per control) and `buttons_end` — results of `button list`.
+  - `recorded` or `record_failed` — how `hotkey record` ended.
 
 Over Bluetooth the stream is a GATT service, `8a1f0001-3c5e-4b7a-9d2e-766b6d636667`:
 write to characteristic `8a1f0002-…` and subscribe to `8a1f0003-…`. Writes and
@@ -240,8 +281,8 @@ and pair again. (The dongle does not yet announce such changes.)
   parsing each device's report map, so the host never needs to re-enumerate.
 - **Clean switches.** On a switch the old host is told everything was
   released, and the new host sees nothing until everything physically held
-  has been let go — no stuck or phantom keys. The switch key itself is never
-  forwarded.
+  has been let go — no stuck or phantom keys. The press that
+  completes a hotkey is never forwarded.
 - **HID++.** Messages are relayed both ways. A host can address device index
   `0xFF` (the first connected HID++ device, as if directly connected) or
   `1..3` (the device in that input slot, like a receiver). Answers return to
@@ -268,6 +309,18 @@ reconnection of devices that are away. So the dongle keeps idle links quiet:
   configurator), it listens at every turn. That choice is the dongle's own
   and needs no agreement with the host, so it changes at once when you
   switch. `status` shows what each host agreed to.
+- Each turn of a link has 2.5 ms set aside (`radio slot`). The radio
+  controller's default is 7.5 ms: two devices at 11.25 ms would ask for more
+  than there is, and turns that overlap are dropped.
+- `radio rhythm on` (off by default, experimental) asks mice for 7.5 ms and
+  keyboards for 15 ms. Rhythms that are multiples of each other keep their
+  distance; 11.25 and 15 ms collide regularly. A device is asked once, and if
+  it then asks for something else it gets that and is left alone.
+
+`radio measure 10` counts for ten seconds what every link got while you use the
+mouse. "Missed" turns are the ones lost to other links. For a waiting host they
+include the turns skipped on purpose, and "silent" ones are normal for a device
+that is not being used.
 
 ## Bring-up notes
 

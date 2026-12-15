@@ -9,8 +9,9 @@
 //! only changes where reports are routed, which is why it is instant.
 
 use core::cell::{Cell, RefCell};
+use core::sync::atomic::Ordering;
 
-use embassy_futures::join::join5;
+use embassy_futures::join::{join, join5};
 use embassy_futures::select::{select, Either};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Channel;
@@ -19,14 +20,17 @@ use embassy_sync::signal::Signal;
 use embassy_time::Timer;
 use static_cell::StaticCell;
 use trouble_host::prelude::*;
-use vkm_core::router::Trigger;
+use vkm_core::console::{AwakeMode, CONTROL_SWITCH};
+use vkm_core::hotkey::{Does, Hotkey, Trigger, MAX_HOTKEYS};
 
+use crate::awake;
 use crate::shared::{self, BleCmd, BLE_CMD, MAX_BLE_HOSTS, MAX_DEVICES};
-use crate::store::{ButtonMaps, Key, PeerRecord, RecentOrder, Settings, Store};
+use crate::store::{Awake, ButtonMaps, Hotkeys, Key, PeerRecord, Radio, RecentOrder, Store};
 
 mod buttons;
 mod central;
 mod peripheral;
+pub mod radio;
 
 pub type Ctrl = nrf_sdc::SoftdeviceController<'static>;
 pub type Pool = DefaultPacketPool;
@@ -125,7 +129,16 @@ pub async fn run(controller: Ctrl, store: Store, address: Address) -> ! {
                 ctx.peers.borrow_mut().hosts[slot] = Some(record);
             }
         }
-        shared::set_trigger(Trigger::from_bytes(store.settings().await.trigger));
+        if let Some(awake) = store.awake().await {
+            awake::set_mode(AwakeMode::from_index(awake.last_mode));
+            awake::set_mode(AwakeMode::from_index(awake.mode));
+            awake::set_seconds(awake.seconds);
+        }
+        if let Some(radio) = store.radio().await {
+            radio::SLOT_US.store(radio.slot_us.clamp(1250, 7500), Ordering::Relaxed);
+            radio::RHYTHM.store(radio.rhythm, Ordering::Relaxed);
+        }
+        restore_hotkeys(ctx, &mut store).await;
         if let Some(recent) = store.recent().await {
             shared::set_recent_order(recent.order);
         }
@@ -144,15 +157,16 @@ pub async fn run(controller: Ctrl, store: Store, address: Address) -> ! {
 
     let mut all = core::mem::MaybeUninit::uninit();
     let all = emplace(&mut all, || {
-        join5(
+        let tasks = join5(
             host,
             central::run(ctx, stack.central()),
             peripheral::run(ctx, stack.peripheral()),
             control(ctx),
             save_recent(ctx),
-        )
+        );
+        join(tasks, radio::measure(ctx))
     });
-    all.await.0
+    all.await.1
 }
 
 /// Builds a large future where it will stay.
@@ -170,6 +184,83 @@ pub async fn run(controller: Ctrl, store: Store, address: Address) -> ! {
 pub(crate) fn emplace<F>(slot: &mut core::mem::MaybeUninit<F>, make: impl FnOnce() -> F) -> core::pin::Pin<&mut F> {
     // SAFETY: see above - the slot stays where it is.
     unsafe { core::pin::Pin::new_unchecked(slot.write(make())) }
+}
+
+/// Loads the hotkeys. Earlier firmware had one switch key, and buttons that
+/// switched hosts by themselves: both become hotkeys.
+async fn restore_hotkeys(ctx: &Ctx<'_>, store: &mut Store) {
+    let mut changed = false;
+    match store.hotkeys().await {
+        Some(stored) => {
+            for (slot, trigger, does) in &stored.keys {
+                if let (Some(trigger), Some(does), true) =
+                    (Trigger::from_bytes(trigger), Does::from_byte(*does), (*slot as usize) < MAX_HOTKEYS)
+                {
+                    shared::set_hotkey(*slot as usize, Some(Hotkey { trigger, does }));
+                }
+            }
+        }
+        None => {
+            if let Some(trigger) = Trigger::from_old_bytes(store.settings().await.trigger) {
+                changed |= shared::add_switch_hotkey(trigger);
+            }
+        }
+    }
+    for slot in 0..MAX_DEVICES {
+        let mut maps = ctx.buttons.borrow()[slot].clone();
+        let mut converted = false;
+        while let Some(i) = maps.maps.iter().position(|(_, target)| *target == CONTROL_SWITCH) {
+            maps.maps[i].1 = buttons::free_output(ctx, slot, &maps);
+            changed |= shared::add_switch_hotkey(Trigger::control(slot as u8, maps.maps[i].0));
+            converted = true;
+        }
+        if converted {
+            // The hotkeys first: if power fails in between, this is done again.
+            store.save_hotkeys(&hotkeys_record()).await;
+            changed = false;
+            store.save_buttons(Key::Buttons(slot), &maps).await;
+            ctx.buttons.borrow_mut()[slot] = maps;
+        }
+    }
+    if changed {
+        store.save_hotkeys(&hotkeys_record()).await;
+    }
+}
+
+fn hotkeys_record() -> Hotkeys {
+    Hotkeys {
+        keys: shared::hotkeys().iter().map(|(n, h)| (*n as u8, h.trigger.to_bytes(), h.does.to_byte())).collect(),
+    }
+}
+
+pub async fn save_hotkeys(ctx: &Ctx<'_>) {
+    ctx.store.lock().await.save_hotkeys(&hotkeys_record()).await;
+}
+
+async fn save_radio(ctx: &Ctx<'_>) {
+    let radio = Radio {
+        slot_us: radio::SLOT_US.load(Ordering::Relaxed),
+        rhythm: radio::RHYTHM.load(Ordering::Relaxed),
+    };
+    ctx.store.lock().await.save_radio(&radio).await;
+}
+
+/// Writes the settings that changed to flash.
+async fn save_changed(ctx: &Ctx<'_>) {
+    if shared::HOTKEYS_CHANGED.swap(false, Ordering::Relaxed) {
+        save_hotkeys(ctx).await;
+    }
+    if shared::AWAKE_CHANGED.swap(false, Ordering::Relaxed) {
+        let awake = Awake {
+            mode: awake::mode() as u8,
+            last_mode: awake::last_mode() as u8,
+            seconds: awake::seconds(),
+        };
+        ctx.store.lock().await.save_awake(&awake).await;
+    }
+    if shared::RADIO_CHANGED.swap(false, Ordering::Relaxed) {
+        save_radio(ctx).await;
+    }
 }
 
 /// Remembers the order in which hosts were used, so that "least recently
@@ -207,7 +298,14 @@ pub async fn forget_host(ctx: &Ctx<'_>, slot: usize) -> bool {
 /// Handles requests from the console and the button.
 async fn control(ctx: &Ctx<'_>) -> ! {
     loop {
-        match BLE_CMD.receive().await {
+        let cmd = match select(shared::SAVE.wait(), BLE_CMD.receive()).await {
+            Either::First(()) => {
+                save_changed(ctx).await;
+                continue;
+            }
+            Either::Second(cmd) => cmd,
+        };
+        match cmd {
             BleCmd::Scan { seconds } => ctx.central_cmd.send(central::Cmd::Scan { seconds }).await,
             BleCmd::PairDevice { entry } => ctx.central_cmd.send(central::Cmd::Pair { entry }).await,
             BleCmd::ForgetDevice { slot } => {
@@ -220,6 +318,9 @@ async fn control(ctx: &Ctx<'_>) -> ! {
                         ctx.store.lock().await.remove(Key::Buttons(slot)).await;
                         ctx.buttons.borrow_mut()[slot] = ButtonMaps::default();
                         shared::with_status(|s| s.devices[slot] = Default::default());
+                        if shared::drop_control_hotkeys(slot, None) {
+                            save_hotkeys(ctx).await;
+                        }
                         ctx.device_kick[slot].signal(());
                         ctx.central_cmd.send(central::Cmd::Refresh).await;
                         shared::announce(format_args!("device {} forgotten", slot + 1));
@@ -246,11 +347,11 @@ async fn control(ctx: &Ctx<'_>) -> ! {
                 Timer::after_millis(500).await;
                 cortex_m::peripheral::SCB::sys_reset();
             }
-            BleCmd::SaveSettings => {
-                let settings = Settings {
-                    trigger: shared::trigger().map(|t| t.to_bytes()).unwrap_or_default(),
-                };
-                ctx.store.lock().await.save_settings(&settings).await;
+            BleCmd::RadioSlot(us) => {
+                radio::SLOT_US.store(us, Ordering::Relaxed);
+                save_radio(ctx).await;
+                Timer::after_millis(500).await;
+                cortex_m::peripheral::SCB::sys_reset();
             }
         }
     }

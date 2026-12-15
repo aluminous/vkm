@@ -24,6 +24,7 @@ use static_cell::StaticCell;
 use trouble_host::prelude::Address;
 use {defmt_rtt as _, embassy_crypto_rustcrypto as _};
 
+mod awake;
 mod ble;
 mod console;
 mod crash;
@@ -247,6 +248,7 @@ async fn main(spawner: Spawner) {
     let mut seed = [0u8; 32];
     rng.blocking_fill_bytes(&mut seed);
     csprng::seed(seed);
+    spawner.spawn(defmt::unwrap!(awake::task()));
     static SDC_MEM_CELL: StaticCell<sdc::Mem<SDC_MEM>> = StaticCell::new();
     let controller = match build_sdc(sdc_p, rng, mpsl, SDC_MEM_CELL.init(sdc::Mem::new())) {
         Ok(controller) => controller,

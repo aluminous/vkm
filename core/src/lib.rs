@@ -7,5 +7,6 @@
 pub mod console;
 pub mod descriptor;
 pub mod hidpp;
+pub mod hotkey;
 pub mod report;
 pub mod router;

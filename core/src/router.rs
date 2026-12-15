@@ -6,6 +6,7 @@
 //! calling [`Router::switch_to`].
 
 use crate::descriptor::{bits, signed_bits, Axis, Kind, Layout};
+use crate::hotkey::{Does, Engine, Event, Held, Hotkey, Input, MAX_HOTKEYS};
 use crate::report::{ConsumerReport, KeyboardReport, MouseReport, Out};
 
 /// Where reports go: `target` is the host index chosen by the firmware.
@@ -13,55 +14,22 @@ pub trait Sink {
     fn send(&mut self, target: u8, out: Out);
 }
 
-/// The recorded key or button that switches hosts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Trigger {
-    /// A key, pressed with exactly these modifiers. Left and right
-    /// modifiers are not distinguished: bit 0 ctrl, 1 shift, 2 alt, 3 GUI.
-    Key { mods: u8, key: u8 },
-    /// A mouse button, as a single-bit mask of the canonical button byte.
-    Button(u8),
-    /// A consumer-control usage (media keys and the like).
-    Consumer(u16),
-}
-
-impl Trigger {
-    /// Fixed-size encoding for persistent storage.
-    pub fn to_bytes(self) -> [u8; 3] {
-        match self {
-            Trigger::Key { mods, key } => [1, mods, key],
-            Trigger::Button(mask) => [2, mask, 0],
-            Trigger::Consumer(usage) => {
-                let u = usage.to_le_bytes();
-                [3, u[0], u[1]]
-            }
-        }
-    }
-
-    pub fn from_bytes(b: [u8; 3]) -> Option<Self> {
-        match b[0] {
-            1 if b[2] != 0 => Some(Trigger::Key { mods: b[1] & 0x0F, key: b[2] }),
-            2 if b[1].count_ones() == 1 => Some(Trigger::Button(b[1])),
-            3 if b[1] != 0 || b[2] != 0 => Some(Trigger::Consumer(u16::from_le_bytes([b[1], b[2]]))),
-            _ => None,
-        }
-    }
-}
-
 /// What the firmware has to do after feeding a report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     None,
-    /// The trigger was pressed: pick the next host and call `switch_to`.
-    Switch,
-    /// A trigger was recorded (and is now active): persist it.
-    Recorded(Trigger),
+    /// A hotkey was pressed. `button` says that it is a single diverted
+    /// button, which can also be held.
+    Hotkey { does: Does, button: bool },
+    /// The hotkey in this slot was recorded (and is now active): persist it.
+    Recorded(usize),
+    RecordingFailed(&'static str),
 }
 
-/// Fold right-hand modifiers onto the left-hand bits.
-fn fold_mods(mods: u8) -> u8 {
-    (mods | (mods >> 4)) & 0x0F
-}
+/// A diverted button that is held, and what the host sees of it.
+pub type Control = (u16, Option<Input>);
+/// Diverted buttons a device can report as held at the same time.
+pub const CONTROLS_HELD: usize = 4;
 
 const KEYS_PER_REPORT: usize = 6;
 
@@ -88,6 +56,7 @@ struct Device {
     keys: [KeySlot; 3],
     consumer: [ConsumerSlot; 2],
     buttons: u8,
+    controls: [Control; CONTROLS_HELD],
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -119,9 +88,7 @@ fn add_usage(usages: &mut [u16; 2], usage: u16) {
 pub struct Router<const D: usize> {
     devices: [Device; D],
     active: u8,
-    trigger: Option<Trigger>,
-    recording: bool,
-    trigger_down: bool,
+    hotkeys: Engine,
     /// What the active host currently believes is held.
     sent: Merged,
     /// After a switch (or a recording), swallow input until everything has
@@ -137,13 +104,12 @@ impl<const D: usize> Router<D> {
             keys: [KeySlot { report_id: 0, used: false, modifiers: 0, keys: [0; 6] }; 3],
             consumer: [ConsumerSlot { report_id: 0, used: false, usages: [0; 2] }; 2],
             buttons: 0,
+            controls: [(0, None); CONTROLS_HELD],
         };
         Self {
             devices: [DEVICE; D],
             active: 0,
-            trigger: None,
-            recording: false,
-            trigger_down: false,
+            hotkeys: Engine::new(),
             sent: Merged {
                 keyboard: KeyboardReport { modifiers: 0, keys: [0; 6] },
                 consumer: ConsumerReport { usages: [0; 2] },
@@ -159,45 +125,91 @@ impl<const D: usize> Router<D> {
         self.active
     }
 
-    pub fn trigger(&self) -> Option<Trigger> {
-        self.trigger
+    pub fn hotkeys(&self) -> &[Option<Hotkey>; MAX_HOTKEYS] {
+        self.hotkeys.slots()
     }
 
-    pub fn set_trigger(&mut self, trigger: Option<Trigger>) {
-        self.trigger = trigger;
-        self.trigger_down = false;
+    pub fn set_hotkey(&mut self, slot: usize, hotkey: Option<Hotkey>) {
+        self.hotkeys.set(slot, hotkey);
     }
 
-    pub fn is_recording(&self) -> bool {
-        self.recording
+    /// The hotkey slot being recorded into.
+    pub fn recording(&self) -> Option<usize> {
+        self.hotkeys.recording()
     }
 
-    /// The next key, mouse button (other than left/right) or consumer key
-    /// pressed becomes the trigger instead of being sent to a host.
-    pub fn start_recording(&mut self, sink: &mut impl Sink) {
+    /// The next key, button or combination becomes a hotkey instead of
+    /// being sent to a host.
+    pub fn start_recording(&mut self, slot: usize, does: Does, now: u32, sink: &mut impl Sink) {
         self.release_all(sink);
-        self.recording = true;
+        self.hotkeys.record(slot, does, now);
     }
 
-    pub fn cancel_recording(&mut self) {
-        self.recording = false;
+    pub fn cancel_recording(&mut self, sink: &mut impl Sink) {
+        self.hotkeys.cancel_recording();
+        self.release_all(sink);
     }
 
-    /// Feed one input report from upstream device `device`.
-    pub fn on_report(&mut self, device: usize, layout: &Layout, report_id: u8, data: &[u8], sink: &mut impl Sink) -> Action {
+    /// Call every now and then, with the time in milliseconds: a recording
+    /// also ends when nothing more happens.
+    pub fn tick(&mut self, now: u32, sink: &mut impl Sink) -> Action {
+        let event = self.hotkeys.tick(now);
+        self.finished(event, sink)
+    }
+
+    /// Feed one input report from upstream device `device`. `now` is the
+    /// time in milliseconds.
+    pub fn on_report(
+        &mut self,
+        device: usize,
+        layout: &Layout,
+        report_id: u8,
+        data: &[u8],
+        now: u32,
+        sink: &mut impl Sink,
+    ) -> Action {
         let Some(dev) = self.devices.get_mut(device) else {
             return Action::None;
         };
         let motion = decode(dev, layout, report_id, data);
-        self.update(motion, sink)
+        self.update(motion, now, sink)
+    }
+
+    /// The diverted buttons of `device` that are held now.
+    pub fn on_controls(&mut self, device: usize, held: &[Control], now: u32, sink: &mut impl Sink) -> Action {
+        let Some(dev) = self.devices.get_mut(device) else {
+            return Action::None;
+        };
+        dev.controls = Default::default();
+        for (place, control) in dev.controls.iter_mut().zip(held) {
+            *place = *control;
+        }
+        self.update(MouseReport::default(), now, sink)
+    }
+
+    /// Whether the active host sees a mouse button held.
+    pub fn dragging(&self) -> bool {
+        self.sent.buttons != 0
+    }
+
+    /// Move the pointer of any host a little, without it counting as input.
+    pub fn nudge(&mut self, target: u8, x: i16, y: i16, sink: &mut impl Sink) {
+        let buttons = if target == self.active { self.sent.buttons } else { 0 };
+        sink.send(target, Out::Mouse(MouseReport { buttons, x, y, ..Default::default() }));
     }
 
     /// Forget everything device `device` holds down (it disconnected).
-    pub fn clear_device(&mut self, device: usize, sink: &mut impl Sink) {
+    pub fn clear_device(&mut self, device: usize, now: u32, sink: &mut impl Sink) -> Action {
         if let Some(dev) = self.devices.get_mut(device) {
             *dev = Device::default();
-            self.update(MouseReport::default(), sink);
+            // What the disappearing device let go of is nobody pressing a
+            // hotkey, but it may end a recording.
+            let action = self.update(MouseReport::default(), now, sink);
+            if !matches!(action, Action::Hotkey { .. }) {
+                return action;
+            }
         }
+        Action::None
     }
 
     /// Make `target` the host that receives input. The old host is told
@@ -230,83 +242,92 @@ impl<const D: usize> Router<D> {
         self.mute_buttons = held.buttons != 0;
     }
 
+    /// What is physically held, as the hotkeys see it.
+    fn held(&self) -> Held {
+        let mut held = Held::default();
+        let mut add = |input| {
+            if !held.inputs.contains(&input) {
+                let _ = held.inputs.push(input);
+            }
+        };
+        for (n, dev) in self.devices.iter().enumerate() {
+            for slot in dev.keys.iter().filter(|s| s.used) {
+                held.mods |= slot.modifiers;
+                slot.keys.iter().filter(|k| **k != 0).for_each(|k| add(Input::Key(*k)));
+            }
+            for slot in dev.consumer.iter().filter(|s| s.used) {
+                slot.usages.iter().filter(|u| **u != 0).for_each(|u| add(Input::Consumer(*u)));
+            }
+            (0..8).filter(|b| dev.buttons & (1 << b) != 0).for_each(|b| add(Input::Button(b)));
+            dev.controls.iter().filter(|c| c.0 != 0).for_each(|c| add(Input::Control { device: n as u8, cid: c.0 }));
+        }
+        held
+    }
+
+    /// What the host is to see of it.
     fn merged(&self) -> Merged {
         let mut m = Merged::default();
-        for dev in &self.devices {
+        for (n, dev) in self.devices.iter().enumerate() {
             for slot in dev.keys.iter().filter(|s| s.used) {
                 m.keyboard.modifiers |= slot.modifiers;
-                for key in slot.keys {
+                for key in slot.keys.into_iter().filter(|k| !self.hotkeys.hides(Input::Key(*k))) {
                     add_key(&mut m.keyboard.keys, key);
                 }
             }
             for slot in dev.consumer.iter().filter(|s| s.used) {
-                for usage in slot.usages {
+                for usage in slot.usages.into_iter().filter(|u| !self.hotkeys.hides(Input::Consumer(*u))) {
                     add_usage(&mut m.consumer.usages, usage);
                 }
             }
-            m.buttons |= dev.buttons;
+            for b in (0..8).filter(|b| !self.hotkeys.hides(Input::Button(*b))) {
+                m.buttons |= dev.buttons & (1 << b);
+            }
+            for (cid, shown) in dev.controls {
+                if self.hotkeys.hides(Input::Control { device: n as u8, cid }) {
+                    continue;
+                }
+                match shown {
+                    Some(Input::Key(key)) => add_key(&mut m.keyboard.keys, key),
+                    Some(Input::Button(b)) => m.buttons |= 1 << b,
+                    Some(Input::Consumer(usage)) => add_usage(&mut m.consumer.usages, usage),
+                    Some(Input::Control { .. }) | None => {}
+                }
+            }
         }
         m
     }
 
-    fn update(&mut self, motion: MouseReport, sink: &mut impl Sink) -> Action {
-        let mut m = self.merged();
-
-        if self.recording {
-            let recorded = if let Some(key) = m.keyboard.keys.iter().copied().find(|k| *k != 0) {
-                Some(Trigger::Key { mods: fold_mods(m.keyboard.modifiers), key })
-            } else if m.buttons & !0x03 != 0 {
-                // Never the left or right button: that would make the mouse unusable.
-                let extra = m.buttons & !0x03;
-                Some(Trigger::Button(1 << extra.trailing_zeros()))
-            } else if m.consumer.usages[0] != 0 {
-                Some(Trigger::Consumer(m.consumer.usages[0]))
-            } else {
-                None
-            };
-            let Some(trigger) = recorded else {
-                return Action::None;
-            };
-            self.recording = false;
-            self.trigger = Some(trigger);
-            // The press that was just recorded must not fire the trigger.
-            self.trigger_down = true;
-            self.mute_keyboard = true;
-            self.mute_consumer = true;
-            self.mute_buttons = true;
-            return Action::Recorded(trigger);
+    /// Translates what the hotkeys report; after a recording the host sees
+    /// nothing until everything has been let go.
+    fn finished(&mut self, event: Event, sink: &mut impl Sink) -> Action {
+        match event {
+            Event::None => Action::None,
+            Event::Fired(slot) => match &self.hotkeys.slots()[slot] {
+                Some(hotkey) => Action::Hotkey {
+                    does: hotkey.does,
+                    button: matches!(hotkey.trigger.inputs.as_slice(), [Input::Control { .. }]),
+                },
+                None => Action::None,
+            },
+            Event::Recorded(slot) => {
+                self.release_all(sink);
+                Action::Recorded(slot)
+            }
+            Event::RecordingFailed(why) => {
+                self.release_all(sink);
+                Action::RecordingFailed(why)
+            }
         }
+    }
 
-        // Detect the trigger and hide it from the hosts.
-        let mut action = Action::None;
-        let down = match self.trigger {
-            Some(Trigger::Key { mods, key }) => {
-                let hit = fold_mods(m.keyboard.modifiers) == mods && m.keyboard.keys.contains(&key);
-                if hit {
-                    for k in m.keyboard.keys.iter_mut().filter(|k| **k == key) {
-                        *k = 0;
-                    }
-                }
-                hit
-            }
-            Some(Trigger::Button(mask)) => {
-                let hit = m.buttons & mask != 0;
-                m.buttons &= !mask;
-                hit
-            }
-            Some(Trigger::Consumer(usage)) => {
-                let hit = m.consumer.usages.contains(&usage);
-                for u in m.consumer.usages.iter_mut().filter(|u| **u == usage) {
-                    *u = 0;
-                }
-                hit
-            }
-            None => false,
-        };
-        if down && !self.trigger_down {
-            action = Action::Switch;
+    fn update(&mut self, motion: MouseReport, now: u32, sink: &mut impl Sink) -> Action {
+        let recording = self.hotkeys.recording().is_some();
+        let event = self.hotkeys.step(&self.held(), motion.wheel != 0 || motion.pan != 0, now);
+        let action = self.finished(event, sink);
+        if recording {
+            return action;
         }
-        self.trigger_down = down;
+        let m = self.merged();
 
         if self.mute_keyboard {
             self.mute_keyboard = !m.keyboard.is_neutral();
@@ -456,7 +477,9 @@ fn key_down(slot: &mut KeySlot, usage: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::console::SwitchTo;
     use crate::descriptor::parse;
+    use crate::hotkey::Trigger;
     use crate::report::BLE_REPORT_MAP;
 
     #[derive(Default)]
@@ -492,6 +515,14 @@ mod tests {
         MouseReport { buttons, x, y, wheel: 0, pan: 0 }.to_bytes()
     }
 
+    const RECENT: Does = Does::Switch(SwitchTo::Recent);
+    const SWITCH: Action = Action::Hotkey { does: RECENT, button: false };
+
+    fn hotkey(mods: u8, inputs: &[Input]) -> Option<Hotkey> {
+        let trigger = Trigger { mods, inputs: heapless::Vec::from_slice(inputs).unwrap(), double: false };
+        Some(Hotkey { trigger, does: RECENT })
+    }
+
     const CTRL: u8 = 0x01;
     const RIGHT_CTRL: u8 = 0x10;
     const F12: u8 = 0x45;
@@ -503,10 +534,10 @@ mod tests {
         let layout = parse(&BLE_REPORT_MAP);
         let mut r: Router<2> = Router::new();
         let mut log = Log::default();
-        assert_eq!(r.on_report(0, &layout, 1, &key_report(0, &[A]), &mut log), Action::None);
-        r.on_report(1, &layout, 2, &mouse_report(1, 5, -3), &mut log);
+        assert_eq!(r.on_report(0, &layout, 1, &key_report(0, &[A]), 0, &mut log), Action::None);
+        r.on_report(1, &layout, 2, &mouse_report(1, 5, -3), 0, &mut log);
         // An identical keyboard report produces nothing new.
-        r.on_report(0, &layout, 1, &key_report(0, &[A]), &mut log);
+        r.on_report(0, &layout, 1, &key_report(0, &[A]), 0, &mut log);
         assert_eq!(
             log.take(),
             vec![
@@ -521,9 +552,9 @@ mod tests {
         let layout = parse(&BLE_REPORT_MAP);
         let mut r: Router<2> = Router::new();
         let mut log = Log::default();
-        r.on_report(0, &layout, 1, &key_report(CTRL, &[A]), &mut log);
-        r.on_report(1, &layout, 1, &key_report(0, &[B]), &mut log);
-        r.clear_device(0, &mut log);
+        r.on_report(0, &layout, 1, &key_report(CTRL, &[A]), 0, &mut log);
+        r.on_report(1, &layout, 1, &key_report(0, &[B]), 0, &mut log);
+        r.clear_device(0, 0, &mut log);
         assert_eq!(log.take(), vec![(0, kbd(CTRL, &[A])), (0, kbd(CTRL, &[A, B])), (0, kbd(0, &[B]))]);
     }
 
@@ -532,28 +563,28 @@ mod tests {
         let layout = parse(&BLE_REPORT_MAP);
         let mut r: Router<1> = Router::new();
         let mut log = Log::default();
-        r.set_trigger(Some(Trigger::Key { mods: 0x01, key: F12 }));
+        r.set_hotkey(0, hotkey(CTRL, &[Input::Key(F12)]));
 
         // Ctrl goes to host 0 as usual.
-        assert_eq!(r.on_report(0, &layout, 1, &key_report(RIGHT_CTRL, &[]), &mut log), Action::None);
+        assert_eq!(r.on_report(0, &layout, 1, &key_report(RIGHT_CTRL, &[]), 0, &mut log), Action::None);
         // Ctrl+F12 (either ctrl) fires; F12 itself is never forwarded.
-        assert_eq!(r.on_report(0, &layout, 1, &key_report(RIGHT_CTRL, &[F12]), &mut log), Action::Switch);
+        assert_eq!(r.on_report(0, &layout, 1, &key_report(RIGHT_CTRL, &[F12]), 0, &mut log), SWITCH);
         r.switch_to(1, &mut log);
         assert_eq!(log.take(), vec![(0, kbd(RIGHT_CTRL, &[])), (0, kbd(0, &[]))]);
 
         // Still holding: no repeat, and host 1 hears nothing yet.
-        assert_eq!(r.on_report(0, &layout, 1, &key_report(RIGHT_CTRL, &[F12]), &mut log), Action::None);
-        r.on_report(0, &layout, 1, &key_report(RIGHT_CTRL, &[]), &mut log);
-        r.on_report(0, &layout, 1, &key_report(0, &[]), &mut log);
+        assert_eq!(r.on_report(0, &layout, 1, &key_report(RIGHT_CTRL, &[F12]), 0, &mut log), Action::None);
+        r.on_report(0, &layout, 1, &key_report(RIGHT_CTRL, &[]), 0, &mut log);
+        r.on_report(0, &layout, 1, &key_report(0, &[]), 0, &mut log);
         assert!(log.take().is_empty());
 
         // Fresh input goes to host 1.
-        r.on_report(0, &layout, 1, &key_report(0, &[A]), &mut log);
+        r.on_report(0, &layout, 1, &key_report(0, &[A]), 0, &mut log);
         assert_eq!(log.take(), vec![(1, kbd(0, &[A]))]);
 
         // F12 alone is an ordinary key.
-        r.on_report(0, &layout, 1, &key_report(0, &[]), &mut log);
-        assert_eq!(r.on_report(0, &layout, 1, &key_report(0, &[F12]), &mut log), Action::None);
+        r.on_report(0, &layout, 1, &key_report(0, &[]), 0, &mut log);
+        assert_eq!(r.on_report(0, &layout, 1, &key_report(0, &[F12]), 0, &mut log), Action::None);
         assert_eq!(log.take(), vec![(1, kbd(0, &[])), (1, kbd(0, &[F12]))]);
     }
 
@@ -563,7 +594,7 @@ mod tests {
         let mut r: Router<1> = Router::new();
         let mut log = Log::default();
         r.switch_to(1, &mut log); // hardware button
-        r.on_report(0, &layout, 1, &key_report(0, &[A]), &mut log);
+        r.on_report(0, &layout, 1, &key_report(0, &[A]), 0, &mut log);
         assert_eq!(log.take(), vec![(1, kbd(0, &[A]))]);
     }
 
@@ -572,12 +603,12 @@ mod tests {
         let layout = parse(&BLE_REPORT_MAP);
         let mut r: Router<1> = Router::new();
         let mut log = Log::default();
-        r.set_trigger(Some(Trigger::Button(0x10)));
-        assert_eq!(r.on_report(0, &layout, 2, &mouse_report(0x11, 2, 0), &mut log), Action::Switch);
+        r.set_hotkey(0, hotkey(0, &[Input::Button(4)]));
+        assert_eq!(r.on_report(0, &layout, 2, &mouse_report(0x11, 2, 0), 0, &mut log), SWITCH);
         assert_eq!(log.take(), vec![(0, Out::Mouse(MouseReport { buttons: 1, x: 2, y: 0, wheel: 0, pan: 0 }))]);
         r.switch_to(1, &mut log);
         // Left button is still down: host 0 gets a release, host 1 only motion.
-        r.on_report(0, &layout, 2, &mouse_report(0x01, 1, 1), &mut log);
+        r.on_report(0, &layout, 2, &mouse_report(0x01, 1, 1), 0, &mut log);
         assert_eq!(
             log.take(),
             vec![
@@ -592,35 +623,92 @@ mod tests {
         let layout = parse(&BLE_REPORT_MAP);
         let mut r: Router<1> = Router::new();
         let mut log = Log::default();
-        r.start_recording(&mut log);
-        // Modifiers alone do not complete a recording, and nothing is forwarded.
-        assert_eq!(r.on_report(0, &layout, 1, &key_report(CTRL, &[]), &mut log), Action::None);
-        let want = Trigger::Key { mods: 0x01, key: F12 };
-        assert_eq!(r.on_report(0, &layout, 1, &key_report(CTRL, &[F12]), &mut log), Action::Recorded(want));
-        assert_eq!(r.trigger(), Some(want));
-        r.on_report(0, &layout, 1, &key_report(0, &[]), &mut log);
+        r.start_recording(2, RECENT, 0, &mut log);
+        // Nothing is forwarded meanwhile.
+        for (at, report) in [(10, key_report(CTRL, &[])), (20, key_report(CTRL, &[F12])), (30, key_report(0, &[]))] {
+            assert_eq!(r.on_report(0, &layout, 1, &report, at, &mut log), Action::None);
+        }
+        assert_eq!(r.tick(100, &mut log), Action::None);
+        assert_eq!(r.tick(1000, &mut log), Action::Recorded(2));
         assert!(log.take().is_empty());
-        // The second press is a real trigger.
-        assert_eq!(r.on_report(0, &layout, 1, &key_report(CTRL, &[F12]), &mut log), Action::Switch);
+        assert_eq!(r.hotkeys()[2], hotkey(CTRL, &[Input::Key(F12)]));
+        // The next press is for real.
+        assert_eq!(r.on_report(0, &layout, 1, &key_report(CTRL, &[F12]), 2000, &mut log), SWITCH);
     }
 
     #[test]
-    fn recording_refuses_left_and_right_buttons() {
+    fn a_modifier_hotkey_does_not_change_what_the_host_sees() {
         let layout = parse(&BLE_REPORT_MAP);
         let mut r: Router<1> = Router::new();
         let mut log = Log::default();
-        r.start_recording(&mut log);
-        assert_eq!(r.on_report(0, &layout, 2, &mouse_report(0x03, 0, 0), &mut log), Action::None);
-        assert_eq!(r.on_report(0, &layout, 2, &mouse_report(0x08, 0, 0), &mut log), Action::Recorded(Trigger::Button(0x08)));
+        r.set_hotkey(0, hotkey(RIGHT_CTRL, &[]));
+        assert_eq!(r.on_report(0, &layout, 1, &key_report(RIGHT_CTRL, &[]), 0, &mut log), Action::None);
+        assert_eq!(log.take(), vec![(0, kbd(RIGHT_CTRL, &[]))]);
+        r.on_report(0, &layout, 1, &key_report(RIGHT_CTRL, &[A]), 50, &mut log);
+        assert_eq!(log.take(), vec![(0, kbd(RIGHT_CTRL, &[A]))]);
+        assert_eq!(r.on_report(0, &layout, 1, &key_report(0, &[]), 100, &mut log), Action::None);
+        assert_eq!(log.take(), vec![(0, kbd(0, &[]))]);
+        // Tapped alone: the release has reached the host when it fires.
+        r.on_report(0, &layout, 1, &key_report(RIGHT_CTRL, &[]), 200, &mut log);
+        assert_eq!(r.on_report(0, &layout, 1, &key_report(0, &[]), 260, &mut log), SWITCH);
+        assert_eq!(log.take(), vec![(0, kbd(RIGHT_CTRL, &[])), (0, kbd(0, &[]))]);
     }
 
     #[test]
-    fn trigger_round_trips_through_storage() {
-        for t in [Trigger::Key { mods: 5, key: 0x45 }, Trigger::Button(0x10), Trigger::Consumer(0x223)] {
-            assert_eq!(Trigger::from_bytes(t.to_bytes()), Some(t));
-        }
-        assert_eq!(Trigger::from_bytes([0xFF; 3]), None);
-        assert_eq!(Trigger::from_bytes([0; 3]), None);
+    fn left_and_right_click_together() {
+        let layout = parse(&BLE_REPORT_MAP);
+        let mut r: Router<1> = Router::new();
+        let mut log = Log::default();
+        r.set_hotkey(0, hotkey(0, &[Input::Button(0), Input::Button(1)]));
+        let click = |buttons| Out::Mouse(MouseReport { buttons, ..Default::default() });
+        r.on_report(0, &layout, 2, &mouse_report(1, 0, 0), 0, &mut log);
+        assert_eq!(r.on_report(0, &layout, 2, &mouse_report(3, 0, 0), 20, &mut log), SWITCH);
+        // The first button reached the host as a click.
+        assert_eq!(log.take(), vec![(0, click(1)), (0, click(0))]);
+        // The host it would have switched to was away: letting go of one
+        // button first does not click the other.
+        r.on_report(0, &layout, 2, &mouse_report(1, 0, 0), 40, &mut log);
+        r.on_report(0, &layout, 2, &mouse_report(0, 0, 0), 60, &mut log);
+        assert!(log.take().is_empty());
+        r.on_report(0, &layout, 2, &mouse_report(1, 0, 0), 80, &mut log);
+        assert_eq!(log.take(), vec![(0, click(1))]);
+    }
+
+    #[test]
+    fn diverted_buttons_reach_the_host_unless_they_fire() {
+        const F13: u8 = 0x68;
+        const DPI: u16 = 0xED;
+        let mut r: Router<2> = Router::new();
+        let mut log = Log::default();
+        let down = [(DPI, Some(Input::Key(F13)))];
+        assert_eq!(r.on_controls(1, &down, 0, &mut log), Action::None);
+        r.on_controls(1, &[], 50, &mut log);
+        assert_eq!(log.take(), vec![(0, kbd(0, &[F13])), (0, kbd(0, &[]))]);
+
+        r.set_hotkey(0, hotkey(0, &[Input::Control { device: 1, cid: DPI }]));
+        assert_eq!(r.on_controls(1, &down, 100, &mut log), Action::Hotkey { does: RECENT, button: true });
+        r.on_controls(1, &[], 150, &mut log);
+        assert!(log.take().is_empty());
+        // Another output, and a button that shows the host nothing.
+        r.set_hotkey(0, None);
+        r.on_controls(1, &[(DPI, Some(Input::Button(5))), (0xEE, None)], 200, &mut log);
+        assert_eq!(log.take(), vec![(0, Out::Mouse(MouseReport { buttons: 0x20, ..Default::default() }))]);
+        // Going away lets go.
+        r.clear_device(1, 250, &mut log);
+        assert_eq!(log.take(), vec![(0, Out::Mouse(MouseReport::default()))]);
+    }
+
+    #[test]
+    fn nudges_keep_held_buttons() {
+        let layout = parse(&BLE_REPORT_MAP);
+        let mut r: Router<1> = Router::new();
+        let mut log = Log::default();
+        r.on_report(0, &layout, 2, &mouse_report(1, 0, 0), 0, &mut log);
+        log.take();
+        r.nudge(0, 2, -1, &mut log);
+        r.nudge(1, 2, -1, &mut log);
+        let moved = |buttons| Out::Mouse(MouseReport { buttons, x: 2, y: -1, ..Default::default() });
+        assert_eq!(log.take(), vec![(0, moved(1)), (1, moved(0))]);
     }
 
     #[test]
@@ -636,7 +724,7 @@ mod tests {
         let mut report = [0u8; 15];
         report[0] = 0x02; // left shift
         report[1] = 0b0000_0011; // usages 4 and 5
-        r.on_report(0, &layout, 7, &report, &mut log);
+        r.on_report(0, &layout, 7, &report, 0, &mut log);
         assert_eq!(log.take(), vec![(0, kbd(0x02, &[A, B]))]);
     }
 }

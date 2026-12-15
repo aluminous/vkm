@@ -4,10 +4,13 @@
 use core::fmt::Write;
 use core::sync::atomic::Ordering;
 
-use vkm_core::console::{parse, write_help, Command};
+use vkm_core::console::{parse, write_help, Command, SwitchTo};
 use vkm_core::hidpp::{self, Message, Origin};
+use vkm_core::hotkey::{Does, MAX_HOTKEYS};
 use vkm_core::report::HIDPP_LONG_LEN;
 
+use crate::awake;
+use crate::ble::radio;
 use crate::shared::{
     self, Addr, BleCmd, ButtonOp, Console, Json, BLE_CMD, LOG_ENABLED, MAX_BLE_HOSTS, MAX_DEVICES, TARGETS, VERSION,
 };
@@ -78,17 +81,58 @@ pub fn execute(mut out: Console, line: &str) {
                 let _ = write!(out, "{e}\r\n");
             }
         },
-        Command::HotkeyRecord => {
-            shared::start_recording();
-            let _ = out.write_str("press the key (with modifiers), extra mouse button or media key to use as the switch\r\n");
+        Command::HotkeyRecord(does) | Command::HotkeySet { does, .. } if !possible(does) => {
+            let _ = write!(out, "Bluetooth hosts are ble1 to ble{MAX_BLE_HOSTS}\r\n");
         }
-        Command::HotkeyClear => {
-            shared::set_trigger(None);
-            ble(out, BleCmd::SaveSettings);
-            let _ = out.write_str("switch key cleared\r\n");
+        Command::HotkeyRecord(does) => match shared::start_recording(does) {
+            Ok(()) => {
+                let _ = out.write_str(
+                    "press the key, button or combination (twice for a double-tap), then let go; input goes nowhere until then\r\n",
+                );
+            }
+            Err(e) => {
+                let _ = write!(out, "{e}\r\n");
+            }
+        },
+        Command::HotkeyCancel => shared::cancel_recording(),
+        Command::HotkeyList => hotkeys(out),
+        Command::HotkeySet { n, does } => {
+            if shared::set_hotkey_action(n as usize, does) {
+                shared::save(&shared::HOTKEYS_CHANGED);
+            }
+            hotkeys(out);
         }
-        Command::HotkeyShow => {
-            hotkey(out);
+        Command::HotkeyClear { n } => {
+            shared::set_hotkey(n as usize, None);
+            shared::save(&shared::HOTKEYS_CHANGED);
+            hotkeys(out);
+        }
+        Command::Awake(None) => keep_awake(out),
+        Command::Awake(Some(mode)) => {
+            awake::set_mode(mode);
+            shared::save(&shared::AWAKE_CHANGED);
+            keep_awake(out);
+        }
+        Command::AwakeEvery { seconds } => {
+            awake::set_seconds(seconds);
+            shared::save(&shared::AWAKE_CHANGED);
+            keep_awake(out);
+        }
+        Command::RadioMeasure { seconds } => {
+            let _ = write!(out, "counting for {seconds} s - use the mouse and keyboard meanwhile\r\n");
+            radio::MEASURE.signal(seconds);
+        }
+        Command::RadioSlot { us } => {
+            let _ = write!(out, "{us} us per turn: restarting\r\n");
+            ble(out, BleCmd::RadioSlot(us));
+        }
+        Command::RadioRhythm(on) => {
+            if let Some(on) = on {
+                radio::RHYTHM.store(on, Ordering::Relaxed);
+                shared::save(&shared::RADIO_CHANGED);
+            }
+            let on = radio::RHYTHM.load(Ordering::Relaxed);
+            let _ = write!(out, "matched rhythms {}\r\n", if on { "on" } else { "off" });
         }
         Command::HidppPing { slot } => hidpp_send(out, slot, hidpp::ping(0x5A)),
         Command::HidppSend { slot, payload } => {
@@ -144,21 +188,33 @@ fn hidpp_send(out: &mut Console, slot: u8, mut msg: Message) {
     }
 }
 
-fn hotkey(out: &mut Console) {
-    let _ = out.write_str("switch key: ");
-    match shared::trigger() {
-        Some(trigger) => shared::write_trigger(out, trigger),
-        None => {
-            let _ = out.write_str("none (the dongle's button always switches)");
-        }
+/// Whether a hotkey can do this here.
+fn possible(does: Does) -> bool {
+    !matches!(does, Does::Switch(SwitchTo::Ble(n)) if n as usize >= MAX_BLE_HOSTS)
+}
+
+fn hotkeys(out: &mut Console) {
+    let _ = out.write_str("hotkeys (the dongle's button always switches too):\r\n");
+    let hotkeys = shared::hotkeys();
+    for (n, hotkey) in &hotkeys {
+        let _ = write!(out, "   {}  {}  ->  ", n + 1, shared::describe(&hotkey.trigger));
+        let _ = hotkey.does.write(out);
+        let _ = out.write_str("\r\n");
     }
-    let _ = out.write_str("\r\n");
+    if hotkeys.is_empty() {
+        let _ = out.write_str("   none\r\n");
+    }
+}
+
+fn keep_awake(out: &mut Console) {
+    let _ = write!(out, "keep awake: {}, after about {} s\r\n", awake::mode().name(), awake::seconds());
 }
 
 fn status(out: &mut Console) {
     let active = shared::active_target();
     let _ = write!(out, "input goes to: {}\r\n", shared::target_name(active));
-    hotkey(out);
+    hotkeys(out);
+    keep_awake(out);
     hosts(out);
     devices(out);
     let reasons = shared::RESET_REASONS.load(core::sync::atomic::Ordering::Relaxed);
@@ -186,22 +242,15 @@ fn status(out: &mut Console) {
 /// Everything `status` shows, as one line of JSON.
 fn json_status(out: &mut Console) {
     let active = shared::active_target();
-    let mut key: heapless::String<40> = heapless::String::new();
-    match shared::trigger() {
-        Some(trigger) => shared::write_trigger(&mut key, trigger),
-        None => {
-            let _ = key.push_str("none");
-        }
-    }
+    let hotkeys = shared::hotkeys();
     shared::read_status(|s| {
         let _ = write!(
             out,
-            "{{\"type\":\"status\",\"version\":{},\"active\":{},\"pairing\":{},\"usb_console\":{},\"switch_key\":{},\"hosts\":[",
+            "{{\"type\":\"status\",\"version\":{},\"active\":{},\"pairing\":{},\"usb_console\":{},\"hosts\":[",
             Json(VERSION),
             active,
             s.host_pairing,
-            shared::USB_CONSOLE_STORED.load(Ordering::Relaxed),
-            Json(&key)
+            shared::USB_CONSOLE_STORED.load(Ordering::Relaxed)
         );
         let _ = write!(out, "{{\"id\":0,\"name\":\"usb\",\"paired\":true,\"connected\":{}}}", s.usb_ready);
         for (i, h) in s.hosts.iter().enumerate() {
@@ -233,8 +282,30 @@ fn json_status(out: &mut Console) {
                 d.hidpp
             );
         }
-        let _ = out.write_str("]}\r\n");
     });
+    let _ = out.write_str("],\"hotkeys\":[");
+    for (i, (n, hotkey)) in hotkeys.iter().enumerate() {
+        let _ = write!(
+            out,
+            "{}{{\"n\":{},\"trigger\":{},\"double\":{},\"action\":\"",
+            if i == 0 { "" } else { "," },
+            n + 1,
+            Json(&shared::trigger_name(&hotkey.trigger)),
+            hotkey.trigger.double
+        );
+        let _ = hotkey.does.write(out);
+        let _ = out.write_str("\"}");
+    }
+    let _ = write!(
+        out,
+        "],\"hotkey_max\":{},\"recording\":{},\"awake\":{{\"mode\":\"{}\",\"seconds\":{}}},\"radio\":{{\"slot_us\":{},\"rhythm\":{}}}}}\r\n",
+        MAX_HOTKEYS,
+        shared::recording().map_or(0, |n| n + 1),
+        awake::mode().name(),
+        awake::seconds(),
+        radio::SLOT_US.load(Ordering::Relaxed),
+        radio::RHYTHM.load(Ordering::Relaxed)
+    );
 }
 
 fn hosts(out: &mut Console) {

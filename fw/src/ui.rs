@@ -3,16 +3,19 @@
 //! * Button, short press: send input to the host used before this one. A
 //!   second quick press goes on to the one before that.
 //! * Button, held for two seconds: let a new Bluetooth host pair. (A
-//!   trackball button set up with `button map … switch` does both too.)
+//!   diverted trackball button with the hotkey "recent" does both too.)
 //! * Green LED (LD1): input goes to the USB host.
 //! * RGB LED (LD2): Bluetooth host 1 = blue, 2 = red, 3 = green, 4 = purple.
 //!   Blinking means that host is not connected. A fast blue blink means a
 //!   new Bluetooth host may pair.
 
+use core::sync::atomic::Ordering;
+
 use embassy_nrf::gpio::{Input, Output};
 use embassy_time::{Duration, Ticker};
 use vkm_core::console::SwitchTo;
 
+use crate::awake;
 use crate::shared::{self, BleCmd, BLE_CMD};
 
 pub struct Leds {
@@ -35,6 +38,8 @@ const TICK_MS: u32 = 10;
 const LONG_PRESS_TICKS: u32 = 2000 / TICK_MS;
 /// How long the LED of a host lights when input starts going to it.
 const PULSE_TICKS: u32 = 1000 / TICK_MS;
+/// One keep-awake flash, half of it dark.
+const FLASH_TICKS: u32 = 400 / TICK_MS;
 
 #[embassy_executor::task]
 pub async fn task(button: Input<'static>, mut leds: Leds) -> ! {
@@ -45,6 +50,7 @@ pub async fn task(button: Input<'static>, mut leds: Leds) -> ! {
     // Ticks left of the pulse that shows where input goes.
     let mut pulse = 0u32;
     let mut shown = (u8::MAX, false);
+    let mut flash = 0u32;
     loop {
         ticker.next().await;
         tick = tick.wrapping_add(1);
@@ -57,7 +63,7 @@ pub async fn task(button: Input<'static>, mut leds: Leds) -> ! {
             crate::reboot_to_bootloader();
         }
 
-        shared::switch_button_tick();
+        shared::tick();
 
         // A press that began before start-up asked for the serial console
         // (see `main`); it is not also a switch or a pairing request.
@@ -102,5 +108,19 @@ pub async fn task(button: Input<'static>, mut leds: Leds) -> ! {
         set(&mut leds.green, active == 3 && lit);
         set(&mut leds.red, (active == 2 || active == 4) && lit);
         set(&mut leds.blue, if pairing { fast } else { (active == 1 || active == 4) && lit });
+
+        // Keep-awake was switched with its hotkey: two white flashes for
+        // on, one for off.
+        if flash == 0 && awake::FLASHES.load(Ordering::Relaxed) > 0 {
+            awake::FLASHES.fetch_sub(1, Ordering::Relaxed);
+            flash = FLASH_TICKS;
+        }
+        if flash > 0 {
+            flash -= 1;
+            let on = flash >= FLASH_TICKS / 2;
+            for led in [&mut leds.red, &mut leds.green, &mut leds.blue] {
+                set(led, on);
+            }
+        }
     }
 }

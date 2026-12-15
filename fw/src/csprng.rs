@@ -15,6 +15,11 @@ pub fn seed(seed: [u8; 32]) {
     RNG.lock(|rng| rng.replace(Some(ChaCha12Rng::from_seed(seed))));
 }
 
+/// A random number for things that only have to look random.
+pub fn random() -> u32 {
+    RNG.lock(|rng| rng.borrow_mut().as_mut().map_or(0x5A5A_1234, |rng| rng.next_u32()))
+}
+
 struct Driver;
 
 impl embassy_crypto::driver::Rng for Driver {

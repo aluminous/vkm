@@ -33,6 +33,10 @@
   .row:first-of-type { border-top: 0; padding-top: 2px; }
   .row .what { flex: 1; min-width: 0; }
   .row .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* A row whose controls go below a name that needs the room. */
+  .row.wrap { flex-wrap: wrap; }
+  .row.wrap .what { flex: 1 1 220px; }
+  .row.wrap .name { white-space: normal; }
   .row .detail { font-size: 13px; color: var(--muted); }
   .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--line); flex: none; }
   .dot.on { background: var(--good); }
@@ -47,7 +51,7 @@
   .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
   .note { font-size: 14px; color: var(--muted); margin: 0 0 4px; }
   .banner { border-left: 3px solid var(--warn); padding: 8px 12px; margin-bottom: 14px; background: var(--card); border-radius: 6px; font-size: 14px; }
-  select, input[type=text] {
+  select, input[type=text], input[type=number] {
     font: inherit; font-size: 14px; padding: 8px; border-radius: 8px; border: 1px solid var(--line);
     background: var(--field); color: var(--text); min-height: 38px; max-width: 100%;
   }
@@ -55,6 +59,7 @@
     font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word;
     background: var(--field); border: 1px solid var(--line); border-radius: 8px; padding: 10px; height: 180px; overflow-y: auto; margin: 0 0 8px;
   }
+  input[type=number] { width: 90px; }
   form { display: flex; gap: 8px; }
   form input { flex: 1; min-width: 0; }
   [hidden] { display: none !important; }
@@ -78,7 +83,7 @@
   <section id="intro">
     <h2>Connecting</h2>
     <p class="note">
-      Hold the dongle's button, or your switch button, for two seconds. The dongle's blue light
+      Hold the dongle's button, or a diverted mouse button whose hotkey is "Previous host", for two seconds. The dongle's blue light
       blinks quickly and it accepts this page for the next two minutes. Then press Connect and pick
       "VKM Configurator".
     </p>
@@ -118,19 +123,54 @@
     <section id="buttons-panel" hidden>
       <h2 id="buttons-title">Buttons</h2>
       <div id="buttons"></div>
+      <p class="note">A button sent to the host as a key or mouse button can be recorded as a hotkey
+        like any key. If no hotkey uses it, the computer receives the chosen key.</p>
       <p class="note">Changes are stored on the dongle and sent to the device each time it connects.</p>
     </section>
 
-    <section>
-      <h2>Switch key</h2>
-      <p class="note">A key, extra mouse button or media key that switches hosts: one press for the
-        host used before this one, a quick second press for the one before that.</p>
-      <div class="row"><span class="what"><span class="name" id="switch-key">none</span></span></div>
-      <div class="actions">
-        <button id="record">Record</button>
-        <button id="clear-key">Clear</button>
+    <section id="hotkeys-panel">
+      <h2>Hotkeys</h2>
+      <p class="note" id="hotkeys-old" hidden>The dongle's firmware needs updating for this page to set hotkeys.</p>
+      <div id="hotkeys-body">
+        <p class="note">A key, mouse button or combination that switches hosts or does something else.
+          Record one, then pick what it does.</p>
+        <div id="hotkey-list"></div>
+        <div class="actions">
+          <select id="new-action" aria-label="What the new hotkey does"></select>
+          <button id="record" class="primary">Record a hotkey</button>
+        </div>
+        <p class="note" id="record-note" hidden>
+          Now press the key, mouse button or combination on one of the connected devices (twice quickly
+          for a double-tap), then let go. Input goes nowhere meanwhile. It gives up after 15 seconds.
+          <button id="record-cancel">Cancel</button>
+        </p>
+        <p class="note" id="record-result" hidden></p>
+        <p class="note">A quick second press of "Previous host" goes one host further back. A modifier
+          alone, such as right Ctrl, works when tapped by itself and keeps working in shortcuts. A
+          double-tap's first press still reaches the computer, so avoid letters. The dongle's own
+          button always switches too.</p>
       </div>
-      <p class="note" id="record-note" hidden>Now press the key or button on one of the connected devices.</p>
+    </section>
+
+    <section id="awake-panel" hidden>
+      <h2>Keep awake</h2>
+      <div class="row wrap">
+        <span class="what"><span class="name">Keep hosts awake</span></span>
+        <select id="awake-mode" aria-label="Which hosts to keep awake"></select>
+        <input type="number" id="awake-seconds" min="10" max="600" step="1" aria-label="Seconds">
+        <span class="detail">seconds</span>
+      </div>
+      <p class="note">Moves the pointer a few pixels and back when a host has received nothing for about
+        that long. A computer kept awake may also not lock itself.</p>
+    </section>
+
+    <section id="radio-panel" hidden>
+      <h2>Radio</h2>
+      <div class="row wrap"><div class="what"><div class="name">Matched link rhythms (experimental)</div>
+        <div class="detail" id="rhythm-state">–</div></div>
+        <button id="rhythm-toggle">Turn on</button></div>
+      <p class="note">Holds mice at 7.5 ms and keyboards at 15 ms so their radio turns do not collide.
+        A device that asks for something else gets it.</p>
     </section>
 
     <section>
@@ -240,6 +280,27 @@ let buttonSlot = 0;
 let buttonList = [];
 let buttonDraft = [];
 let found = [];
+let hotkeysShown = null;   // the hotkeys data the list was last built from
+let recordStarted = 0;     // when this page asked for a recording, 0 if none
+let recordTimer = null;
+
+const HOTKEY_ACTIONS = [
+  ["recent", "Previous host"], ["next", "Next host"], ["usb", "USB"],
+  ["ble1", "Bluetooth 1"], ["ble2", "Bluetooth 2"], ["ble3", "Bluetooth 3"], ["ble4", "Bluetooth 4"],
+  ["awake", "Keep-awake on/off"],
+];
+const AWAKE_MODES = [
+  ["off", "Off"], ["active", "Only the host in use"],
+  ["inactive", "Only the other hosts"], ["all", "All connected hosts"],
+];
+// What a diverted button can be sent to the host as ("auto" is offered separately).
+const BUTTON_OUTPUTS = [
+  ...Array.from({ length: 12 }, (_, i) => ["f" + (13 + i), "F" + (13 + i)]),
+  ["mouse6", "Mouse button 6"], ["mouse7", "Mouse button 7"], ["mouse8", "Mouse button 8"],
+  ["mute", "Mute"], ["volume-up", "Volume up"], ["volume-down", "Volume down"],
+  ["play-pause", "Play/pause"], ["next-track", "Next track"], ["previous-track", "Previous track"],
+  ["none", "nothing"],
+];
 
 function el(tag, props = {}, ...children) {
   const node = Object.assign(document.createElement(tag), props);
@@ -257,8 +318,9 @@ function send(command) {
   if (!link) return;
   log("> " + command);
   link.send(command);
-  // Most commands change something the status shows.
-  setTimeout(refresh, 400);
+  // Most commands change something the status shows. Not help, which is long
+  // enough to fill the dongle's output by itself.
+  if (!/^\s*(help|\?)/.test(command)) setTimeout(refresh, 400);
 }
 
 function refresh() {
@@ -272,7 +334,6 @@ function onLine(line) {
     handle(message);
   } else {
     log(line);
-    if (/switch key recorded/.test(line)) $("record-note").hidden = true;
   }
 }
 
@@ -294,13 +355,104 @@ function handle(m) {
     case "buttons_end":
       if (m.slot === buttonSlot) { buttonList = buttonDraft; renderButtons(); }
       break;
+    case "recorded":
+      showRecording(false);
+      $("record-result").hidden = false;
+      $("record-result").textContent = "Recorded as hotkey " + m.n + ".";
+      refresh();
+      break;
+    case "record_failed":
+      showRecording(false);
+      $("record-result").hidden = false;
+      $("record-result").textContent = "Nothing was recorded: " + m.why;
+      break;
   }
+}
+
+// A control the person is using (focused, or a list open) is left alone;
+// the next poll brings it up to date once they are done with it.
+function sync(control, value) {
+  if (document.activeElement !== control) control.value = value;
+}
+
+function actionSelect(current, onpick) {
+  const select = el("select");
+  for (const [value, label] of HOTKEY_ACTIONS) select.append(el("option", { value }, label));
+  // An action this page does not know yet is still shown, not mistaken for another one.
+  if (!HOTKEY_ACTIONS.some(([value]) => value === current)) select.append(el("option", { value: current }, current));
+  if (current !== undefined) select.value = current;
+  if (onpick) select.onchange = () => onpick(select.value);
+  return select;
+}
+
+function showRecording(on) {
+  clearTimeout(recordTimer);
+  recordStarted = on ? Date.now() : 0;
+  // The dongle gives up after 15 seconds and says so; this covers a lost message.
+  if (on) recordTimer = setTimeout(() => showRecording(false), 17000);
+  $("record-note").hidden = !on;
+  $("record-cancel").disabled = false;
+  $("new-action").disabled = on;
+  if (on) $("record-result").hidden = true;
+  updateRecordButton();
+}
+
+function updateRecordButton() {
+  const max = status && status.hotkey_max ? status.hotkey_max : 8;
+  const used = status && status.hotkeys ? status.hotkeys.length : 0;
+  $("record").disabled = !!recordStarted || used >= max;
+  $("record").title = used >= max ? "All " + max + " hotkeys are used. Remove one first." : "";
+}
+
+function renderHotkeys() {
+  const supported = Array.isArray(status.hotkeys);
+  $("hotkeys-old").hidden = supported;
+  $("hotkeys-body").hidden = !supported;
+  if (!supported) return;
+
+  // The dongle reports recording 0 when it is not recording. Just after asking,
+  // a status that was already on its way can still say 0, so give it a moment.
+  if (status.recording > 0 && !recordStarted) showRecording(true);
+  else if (status.recording === 0 && recordStarted && Date.now() - recordStarted > 1500) showRecording(false);
+  updateRecordButton();
+
+  // Rebuilt only when the data changed and nobody is in the middle of a row.
+  const list = $("hotkey-list");
+  const key = JSON.stringify(status.hotkeys);
+  if (key === hotkeysShown || list.contains(document.activeElement)) return;
+  hotkeysShown = key;
+  list.replaceChildren();
+  for (const h of status.hotkeys) {
+    const select = actionSelect(h.action, (action) => {
+      select.blur();
+      send("hotkey set " + h.n + " " + action);
+    });
+    const remove = el("button", {
+      className: "danger",
+      onclick: () => { remove.blur(); send("hotkey clear " + h.n); },
+    }, "Remove");
+    list.append(el("div", { className: "row wrap" },
+      el("div", { className: "what" }, el("div", { className: "name" }, (h.double ? "double-tap " : "") + h.trigger)),
+      select, remove));
+  }
+  if (!status.hotkeys.length) list.append(el("p", { className: "note" }, "No hotkeys yet."));
 }
 
 function renderStatus() {
   $("version").textContent = status.version;
-  $("switch-key").textContent = status.switch_key;
   $("pairing-note").hidden = !status.pairing;
+  renderHotkeys();
+
+  $("awake-panel").hidden = !status.awake;
+  if (status.awake) {
+    sync($("awake-mode"), status.awake.mode);
+    sync($("awake-seconds"), status.awake.seconds);
+  }
+  $("radio-panel").hidden = !status.radio;
+  if (status.radio) {
+    $("rhythm-state").textContent = status.radio.rhythm ? "On" : "Off";
+    $("rhythm-toggle").textContent = status.radio.rhythm ? "Turn off" : "Turn on";
+  }
   if ("usb_console" in status) {
     $("usb-console").textContent = status.usb_console ? "On" : "Off";
     $("usb-console-toggle").textContent = status.usb_console ? "Turn off" : "Turn on";
@@ -394,6 +546,18 @@ function loadButtons(device) {
   send("button list " + device.slot);
 }
 
+// A button change takes the dongle up to about a second, so ask again after
+// a moment to show the result.
+function changeButton(command) {
+  const slot = buttonSlot;
+  send(command);
+  setTimeout(() => {
+    if (slot !== buttonSlot) return;
+    buttonDraft = [];
+    send("button list " + slot);
+  }, 1500);
+}
+
 function controlLabel(b) {
   return b.name || "0x" + b.cid.toString(16).padStart(4, "0");
 }
@@ -409,19 +573,32 @@ function renderButtons() {
     } else {
       const select = el("select");
       select.append(el("option", { value: "self" }, "its own function"));
-      if (b.divert) select.append(el("option", { value: "switch" }, "switch hosts"));
       if (b.remap) {
         for (const other of buttonList) {
           if (other.cid !== b.cid && other.remap) {
-            select.append(el("option", { value: other.cid.toString(16) }, "act as " + controlLabel(other)));
+            select.append(el("option", { value: "map:" + other.cid.toString(16) }, "act as " + controlLabel(other)));
           }
         }
       }
-      select.value = b.switch ? "switch" : b.target ? b.target.toString(16) : "self";
+      if (b.divert) {
+        const group = el("optgroup", { label: "for hotkeys, and sent to the host as" });
+        // "auto" is only a choice until the dongle has picked a key; after that the key is shown.
+        if (!b.switch || !b.as || b.as === "auto") {
+          group.append(el("option", { value: "out:auto" }, "a free F key (recommended)"));
+        }
+        for (const [value, label] of BUTTON_OUTPUTS) group.append(el("option", { value: "out:" + value }, label));
+        if (b.as && b.as !== "auto" && !BUTTON_OUTPUTS.some(([value]) => value === b.as)) {
+          group.append(el("option", { value: "out:" + b.as }, b.as));
+        }
+        select.append(group);
+      }
+      select.value = b.switch ? "out:" + (b.as || "auto") : b.target ? "map:" + b.target.toString(16) : "self";
       select.onchange = () => {
         const cid = b.cid.toString(16);
-        if (select.value === "self") send("button clear " + buttonSlot + " " + cid);
-        else send("button map " + buttonSlot + " " + cid + " " + select.value);
+        const [kind, value] = select.value.split(":");
+        if (kind === "out") changeButton("button divert " + buttonSlot + " " + cid + " " + value);
+        else if (kind === "map") changeButton("button map " + buttonSlot + " " + cid + " " + value);
+        else changeButton("button clear " + buttonSlot + " " + cid);
       };
       row.append(select);
     }
@@ -487,8 +664,22 @@ $("scan").onclick = () => {
 $("usb-console-toggle").onclick = () => {
   if (status) send("console usb " + (status.usb_console ? "off" : "on"));
 };
-$("record").onclick = () => { send("hotkey record"); $("record-note").hidden = false; };
-$("clear-key").onclick = () => { send("hotkey clear"); $("record-note").hidden = true; };
+for (const [value, label] of HOTKEY_ACTIONS) $("new-action").append(el("option", { value }, label));
+$("record").onclick = () => {
+  send("hotkey record " + $("new-action").value);
+  showRecording(true);
+};
+$("record-cancel").onclick = () => { send("hotkey cancel"); showRecording(false); };
+for (const [value, label] of AWAKE_MODES) $("awake-mode").append(el("option", { value }, label));
+$("awake-mode").onchange = () => { send("awake " + $("awake-mode").value); $("awake-mode").blur(); };
+$("awake-seconds").onchange = () => {
+  const seconds = Math.round(Number($("awake-seconds").value));
+  if (seconds >= 10 && seconds <= 600) send("awake every " + seconds);
+  else $("awake-seconds").value = status && status.awake ? status.awake.seconds : 60;
+};
+$("rhythm-toggle").onclick = () => {
+  if (status && status.radio) send("radio rhythm " + (status.radio.rhythm ? "off" : "on"));
+};
 $("console").onsubmit = (e) => {
   e.preventDefault();
   const command = $("command").value.trim();

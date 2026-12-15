@@ -8,6 +8,7 @@ use core::sync::atomic::Ordering;
 use embassy_time::{with_timeout, Duration};
 use vkm_core::console::{control_name, CONTROL_SWITCH};
 use vkm_core::hidpp::{Message, Origin, CONSOLE_SW_ID};
+use vkm_core::hotkey::{divert, Trigger};
 use vkm_core::report::HIDPP_LONG_LEN;
 
 use super::Ctx;
@@ -66,7 +67,7 @@ async fn remap(slot: usize, feature: u8, cid: u16, target: u16) -> Result<(), &'
     // Flags: bit 1 says "set diverting", bit 0 is its new value. A
     // diverted button is reported to us in a message of its own instead
     // of acting as a button.
-    let params = if target == CONTROL_SWITCH {
+    let params = if divert::is(target) {
         [c[0], c[1], 0x03, 0, 0]
     } else {
         let t = target.to_be_bytes();
@@ -75,14 +76,10 @@ async fn remap(slot: usize, feature: u8, cid: u16, target: u16) -> Result<(), &'
     request(slot, feature, 3, &params).await.map(|_| ())
 }
 
-/// Tell the input path which buttons of this device switch hosts.
+/// Tell the input path which buttons of this device are diverted.
 fn watch(slot: usize, feature: u8, maps: &ButtonMaps) {
-    let mut cids = [0u16; 4];
-    let switches = maps.maps.iter().filter(|(_, target)| *target == CONTROL_SWITCH);
-    for (place, (cid, _)) in cids.iter_mut().zip(switches) {
-        *place = *cid;
-    }
-    shared::set_diverted(slot, feature, cids);
+    let diverted = maps.maps.iter().filter(|(_, target)| divert::is(*target));
+    shared::set_diverted(slot, feature, diverted.map(|(cid, target)| (*cid, divert::shown(*target))).collect());
 }
 
 fn write_control(out: &mut impl Write, cid: u16) {
@@ -96,7 +93,7 @@ fn write_control(out: &mut impl Write, cid: u16) {
     }
 }
 
-async fn list(slot: usize) -> Result<(), &'static str> {
+async fn list(ctx: &Ctx<'_>, slot: usize) -> Result<(), &'static str> {
     let feature = feature(slot).await?;
     let count = request(slot, feature, 0, &[]).await?[3];
     let mut out = Console::All;
@@ -109,26 +106,35 @@ async fn list(slot: usize) -> Result<(), &'static str> {
         let target = u16::from_be_bytes([reporting[6], reporting[7]]);
         let _ = write!(out, "  0x{cid:04x}  {:<10}  ", control_name(cid).unwrap_or(""));
         let diverted = reporting[5] & 0x01 != 0;
+        let ours = ctx.buttons.borrow()[slot].maps.iter().find(|(c, t)| *c == cid && divert::is(*t)).map(|(_, t)| *t);
+        let mut shown: heapless::String<24> = heapless::String::new();
+        if let Some(target) = ours {
+            let _ = divert::write(&mut shown, target);
+        }
         shared::event(format_args!(
-            "{{\"type\":\"button\",\"slot\":{},\"cid\":{},\"name\":{},\"remap\":{},\"divert\":{},\"switch\":{},\"target\":{}}}",
+            "{{\"type\":\"button\",\"slot\":{},\"cid\":{},\"name\":{},\"remap\":{},\"divert\":{},\"switch\":{},\"target\":{},\"as\":{}}}",
             slot + 1,
             cid,
             shared::Json(control_name(cid).unwrap_or("")),
             remappable,
             divertable,
             diverted,
-            if target == cid { 0 } else { target }
+            if target == cid { 0 } else { target },
+            shared::Json(&shown)
         ));
         if diverted {
-            let _ = out.write_str("switches hosts");
+            let _ = match ours {
+                Some(_) => write!(out, "for hotkeys; hosts see {shown}"),
+                None => out.write_str("diverted by software on a host"),
+            };
         } else if target != 0 && target != cid {
             let _ = out.write_str("acts as ");
             write_control(&mut out, target);
         } else {
             let _ = out.write_str(match (remappable, divertable) {
-                (true, true) => "can act as another button, or switch",
+                (true, true) => "can act as another button, or be used in hotkeys",
                 (true, false) => "can act as another button",
-                (false, true) => "can switch",
+                (false, true) => "can be used in hotkeys",
                 (false, false) => "fixed",
             });
         }
@@ -142,28 +148,54 @@ async fn list(slot: usize) -> Result<(), &'static str> {
 async fn map(ctx: &Ctx<'_>, slot: usize, cid: u16, target: u16) -> Result<(), &'static str> {
     let mut maps = ctx.buttons.borrow()[slot].clone();
     maps.maps.retain(|(c, _)| *c != cid);
+    // "switch" is short for diverting it and giving it the hotkey.
+    let switch = target == CONTROL_SWITCH;
+    if switch && !shared::room_for(&Trigger::control(slot as u8, cid)) {
+        return Err("all 8 hotkeys are in use - 'hotkey clear <n>' first");
+    }
+    let target = if switch || target == divert::AUTO { free_output(ctx, slot, &maps) } else { target };
     if target != cid && maps.maps.push((cid, target)).is_err() {
-        return Err("at most 4 remapped buttons per device - clear one first");
+        return Err("at most 6 changed buttons per device - clear one first");
     }
     let feature = feature(slot).await?;
     remap(slot, feature, cid, target).await?;
     ctx.store.lock().await.save_buttons(Key::Buttons(slot), &maps).await;
     watch(slot, feature, &maps);
     ctx.buttons.borrow_mut()[slot] = maps;
+    let hotkeys_changed = if switch {
+        shared::add_switch_hotkey(Trigger::control(slot as u8, cid))
+    } else {
+        !divert::is(target) && shared::drop_control_hotkeys(slot, Some(cid))
+    };
+    if hotkeys_changed {
+        super::save_hotkeys(ctx).await;
+    }
     let mut out = Console::All;
     let _ = out.write_str("\r\n");
     write_control(&mut out, cid);
     if target == cid {
-        let _ = out.write_str(" is itself again\r\n");
-    } else if target == CONTROL_SWITCH {
-        let _ = out.write_str(" now switches hosts (kept across reconnects)\r\n");
+        let _ = out.write_str(" is itself again");
+    } else if divert::is(target) {
+        let _ = out.write_str(" can be used in hotkeys; hosts see ");
+        let _ = divert::write(&mut out, target);
     } else {
         let _ = out.write_str(" now acts as ");
         write_control(&mut out, target);
-        let _ = out.write_str(" (kept across reconnects)\r\n");
     }
+    if hotkeys_changed {
+        let _ = out.write_str(if switch { "; it now switches hosts" } else { "; its hotkey was removed" });
+    }
+    let _ = out.write_str("\r\n");
     shared::prompt();
     Ok(())
+}
+
+/// A key for hosts to see that no other diverted button uses. `maps` is
+/// what the device in `slot` is about to have.
+pub fn free_output(ctx: &Ctx<'_>, slot: usize, maps: &ButtonMaps) -> u16 {
+    let all = ctx.buttons.borrow();
+    let others = all.iter().enumerate().filter(|(n, _)| *n != slot).flat_map(|(_, m)| m.maps.iter());
+    divert::free(others.chain(maps.maps.iter()).map(|(_, target)| *target))
 }
 
 /// Send the stored remaps to a device that has just connected.
@@ -183,7 +215,7 @@ async fn apply(ctx: &Ctx<'_>, slot: usize) -> Result<(), &'static str> {
 
 pub async fn run(ctx: &Ctx<'_>, slot: usize, op: ButtonOp) {
     let result = match op {
-        ButtonOp::List => list(slot).await,
+        ButtonOp::List => list(ctx, slot).await,
         ButtonOp::Map { cid, target } => map(ctx, slot, cid, target).await,
         ButtonOp::Clear { cid } => map(ctx, slot, cid, cid).await,
         ButtonOp::Apply => apply(ctx, slot).await,

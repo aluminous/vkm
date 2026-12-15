@@ -124,6 +124,7 @@ pub async fn run<'a>(ctx: &'a Ctx<'a>, peripheral: Peripheral<'a, Ctrl, Pool>) -
         Ok(server) => server,
         Err(e) => defmt::panic!("GATT server: {}", e),
     };
+    super::radio::set_slots(ctx).await;
     let advertising: Advertising<'a> = Mutex::new(peripheral);
     // One worker per host slot, so that many hosts can be connected at
     // once, and one more for a configuration tool that is not a host.
@@ -389,6 +390,9 @@ async fn timing(ctx: &Ctx<'_>, conn: &Connection<'_, Pool>, slot: &Cell<Option<u
     loop {
         Timer::after_millis(100).await;
         let Some(slot) = slot.get() else { continue };
+        if connected == 0 {
+            shared::with_status(|s| s.hosts[slot].handle = conn.handle().raw());
+        }
         connected += 1;
         let now = embassy_time::Instant::now().as_millis() as u32;
         let talking = talked.get().is_some_and(|at| now.wrapping_sub(at) < TALKING_MS);

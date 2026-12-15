@@ -15,6 +15,7 @@ use vkm_core::descriptor;
 use vkm_core::hidpp::Message;
 use vkm_core::report::{HIDPP_LONG_LEN, RID_HIDPP_LONG};
 
+use super::radio::{self, Wish};
 use super::{Ctrl, Ctx, Pool};
 use crate::shared::{self, BleCmd, ButtonOp, Console, BLE_CMD, DEVICE_LEDS, HIDPP_TO_DEVICE, MAX_DEVICES};
 use crate::store::{Key, PeerRecord};
@@ -52,10 +53,15 @@ struct ScanEntry {
 static SCAN: BlockingMutex<CriticalSectionRawMutex, RefCell<Vec<ScanEntry, 12>>> =
     BlockingMutex::new(RefCell::new(Vec::new()));
 
-/// Collects advertisements of HID devices while a scan is running.
+/// Collects advertisements of HID devices while a scan is running, and the
+/// controller's reports about the links.
 pub struct ScanHandler;
 
 impl EventHandler for ScanHandler {
+    fn on_vendor(&self, vendor: &bt_hci::event::Vendor<'_>) {
+        radio::on_vendor(&vendor.params);
+    }
+
     fn on_adv_reports(&self, mut reports: LeAdvReportsIter<'_>) {
         while let Some(Ok(report)) = reports.next() {
             seen(Address::new(report.addr_kind, report.addr), report.rssi, report.data);
@@ -132,7 +138,7 @@ fn connect_scan<'a>(targets: &'a [Address]) -> ScanConfig<'a> {
     }
 }
 
-fn connect_params() -> RequestedConnParams {
+pub fn connect_params() -> RequestedConnParams {
     RequestedConnParams {
         // As fast as Bluetooth LE goes; devices that want something slower
         // ask for it once connected, and we agree.
@@ -163,6 +169,7 @@ pub async fn run<'a>(ctx: &'a Ctx<'a>, mut central: Central<'a, Ctrl, Pool>) -> 
 /// Owns the central: reconnects paired devices, and runs scans and new
 /// pairings when the console asks for them.
 async fn manager<'a>(ctx: &'a Ctx<'a>, central: &mut Central<'a, Ctrl, Pool>, queues: &[ConnQueue<'a>; MAX_DEVICES]) -> ! {
+    radio::set_slots(ctx).await;
     loop {
         // Paired devices that are not connected right now.
         let mut wanted: Vec<Address, MAX_DEVICES> = Vec::new();
@@ -396,9 +403,13 @@ async fn session<'a>(ctx: &'a Ctx<'a>, slot: usize, new: &NewConn<'a>) -> Result
     let client = GattClient::<Ctrl, Pool, 10>::new(ctx.stack, conn)
         .await
         .map_err(ble_err("could not start GATT"))?;
-    match select3(client.task(), events(ctx, slot, conn), relay(slot, &client)).await {
+    shared::with_status(|s| s.devices[slot].handle = conn.handle().raw());
+    let wish = Wish::default();
+    let links = select(events(ctx, slot, conn, &wish), radio::rhythm(ctx, slot, conn, &wish));
+    match select3(client.task(), links, relay(slot, &client)).await {
         Either3::First(r) => r.map_err(ble_err("connection lost")),
-        Either3::Second(r) => r,
+        Either3::Second(Either::First(r)) => r,
+        Either3::Second(Either::Second(never)) => never,
         Either3::Third(r) => r,
     }
 }
@@ -440,11 +451,12 @@ async fn pair_device(ctx: &Ctx<'_>, conn: &Connection<'_, Pool>) -> Result<BondI
 }
 
 /// Connection-level events for an established device link.
-async fn events(ctx: &Ctx<'_>, slot: usize, conn: &Connection<'_, Pool>) -> Result<(), &'static str> {
+async fn events(ctx: &Ctx<'_>, slot: usize, conn: &Connection<'_, Pool>, wish: &Wish) -> Result<(), &'static str> {
     loop {
         match conn.next().await {
             ConnectionEvent::Disconnected { .. } => return Ok(()),
             ConnectionEvent::RequestConnectionParams(request) => {
+                wish.note(request.params());
                 let _ = request.accept(None, ctx.stack).await;
             }
             ConnectionEvent::BondLost => {

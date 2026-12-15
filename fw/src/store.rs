@@ -8,6 +8,7 @@ use sequential_storage::cache::NoCache;
 use sequential_storage::map::{MapConfig, MapStorage, PostcardValue};
 use serde::{Deserialize, Serialize};
 use trouble_host::prelude::*;
+use vkm_core::hotkey::{Trigger, MAX_HOTKEYS};
 
 /// Largest serialized client attribute table kept for a host.
 pub const CCCD_MAX: usize = 64;
@@ -32,7 +33,8 @@ pub const USB_CONSOLE_DEFAULT: bool = false;
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Settings {
-    /// `vkm_core::router::Trigger::to_bytes`, all zero for none.
+    /// The one switch key of earlier firmware, all zero for none. Only read,
+    /// to turn it into a hotkey.
     pub trigger: [u8; 3],
 }
 
@@ -44,13 +46,44 @@ pub struct Flag(pub bool);
 
 impl PostcardValue<'_> for Flag {}
 
-/// Button remaps of a Logitech device: (control, acts as).
+/// Remapped or diverted buttons per device.
+pub const REMAPS: usize = 6;
+
+/// Button remaps of a Logitech device: (control, acts as), where "acts as"
+/// is another control or one of `vkm_core::hotkey::divert`.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ButtonMaps {
-    pub maps: Vec<(u16, u16), 4>,
+    pub maps: Vec<(u16, u16), REMAPS>,
 }
 
 impl PostcardValue<'_> for ButtonMaps {}
+
+/// Hotkeys as (slot, trigger, what it does).
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Hotkeys {
+    pub keys: Vec<(u8, [u8; Trigger::BYTES], u8), MAX_HOTKEYS>,
+}
+
+impl PostcardValue<'_> for Hotkeys {}
+
+/// Keep-awake; the modes are `AwakeMode` as numbers.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Awake {
+    pub mode: u8,
+    pub last_mode: u8,
+    pub seconds: u16,
+}
+
+impl PostcardValue<'_> for Awake {}
+
+/// See `ble::radio`.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Radio {
+    pub slot_us: u16,
+    pub rhythm: bool,
+}
+
+impl PostcardValue<'_> for Radio {}
 
 /// Hosts in order of use, most recent first (`shared::recent_order`).
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -66,6 +99,9 @@ pub enum Key {
     Recent,
     /// Whether the USB device includes the serial console.
     UsbConsole,
+    Hotkeys,
+    Awake,
+    Radio,
     Device(usize),
     Host(usize),
     /// Button remaps of the device in this slot.
@@ -78,6 +114,9 @@ impl Key {
             Key::Settings => 0x01,
             Key::Recent => 0x02,
             Key::UsbConsole => 0x03,
+            Key::Hotkeys => 0x04,
+            Key::Awake => 0x05,
+            Key::Radio => 0x06,
             Key::Device(n) => 0x10 + n as u8,
             Key::Host(n) => 0x20 + n as u8,
             Key::Buttons(n) => 0x30 + n as u8,
@@ -169,9 +208,34 @@ impl Store {
         }
     }
 
-    pub async fn save_settings(&mut self, settings: &Settings) {
-        if self.map.store_item(&mut self.buf, &Key::Settings.raw(), settings).await.is_err() {
-            defmt::error!("store: could not write settings");
+    /// `None` if it was never stored.
+    pub async fn hotkeys(&mut self) -> Option<Hotkeys> {
+        self.map.fetch_item::<Hotkeys>(&mut self.buf, &Key::Hotkeys.raw()).await.ok().flatten()
+    }
+
+    pub async fn save_hotkeys(&mut self, hotkeys: &Hotkeys) {
+        if self.map.store_item(&mut self.buf, &Key::Hotkeys.raw(), hotkeys).await.is_err() {
+            defmt::error!("store: could not write the hotkeys");
+        }
+    }
+
+    pub async fn awake(&mut self) -> Option<Awake> {
+        self.map.fetch_item::<Awake>(&mut self.buf, &Key::Awake.raw()).await.ok().flatten()
+    }
+
+    pub async fn save_awake(&mut self, awake: &Awake) {
+        if self.map.store_item(&mut self.buf, &Key::Awake.raw(), awake).await.is_err() {
+            defmt::error!("store: could not write the keep-awake setting");
+        }
+    }
+
+    pub async fn radio(&mut self) -> Option<Radio> {
+        self.map.fetch_item::<Radio>(&mut self.buf, &Key::Radio.raw()).await.ok().flatten()
+    }
+
+    pub async fn save_radio(&mut self, radio: &Radio) {
+        if self.map.store_item(&mut self.buf, &Key::Radio.raw(), radio).await.is_err() {
+            defmt::error!("store: could not write the radio settings");
         }
     }
 }

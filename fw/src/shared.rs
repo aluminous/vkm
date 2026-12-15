@@ -13,8 +13,12 @@ use heapless::{String, Vec};
 use vkm_core::console::SwitchTo;
 use vkm_core::descriptor::Layout;
 use vkm_core::hidpp::{HidppRelay, Message, Origin};
+use vkm_core::hotkey::{Does, Hotkey, Input, Trigger, MAX_HOTKEYS};
 use vkm_core::report::{MouseReport, Out};
-use vkm_core::router::{Action, Router, Sink, Trigger};
+use vkm_core::router::{Action, Control, Router, Sink, CONTROLS_HELD};
+
+use crate::awake;
+use crate::store::REMAPS;
 
 /// Paired keyboards and mice.
 pub const MAX_DEVICES: usize = 3;
@@ -43,38 +47,44 @@ pub static HIDPP_TO_BLE: [Channel<M, Message, 8>; MAX_BLE_HOSTS] = [const { Chan
 pub static HIDPP_REPLY: Channel<M, Message, 4> = Channel::new();
 pub static HIDPP_WAITING: AtomicBool = AtomicBool::new(false);
 
-/// Buttons of a Logitech device that switch hosts. The device reports
-/// them in HID++ messages ("diverted") instead of as button presses.
-#[derive(Clone, Copy)]
+/// Buttons of a Logitech device that it reports in HID++ messages
+/// ("diverted") instead of as button presses.
+#[derive(Clone)]
 struct Diverted {
     /// Where the device keeps its button feature; 0 = nothing diverted.
     feature: u8,
-    cids: [u16; 4],
+    controls: Vec<Control, REMAPS>,
     down: bool,
 }
 
 static DIVERTED: Mutex<M, RefCell<[Diverted; MAX_DEVICES]>> =
-    Mutex::new(RefCell::new([Diverted { feature: 0, cids: [0; 4], down: false }; MAX_DEVICES]));
+    Mutex::new(RefCell::new([const { Diverted { feature: 0, controls: Vec::new(), down: false } }; MAX_DEVICES]));
 
-/// Set which controls of the device in `slot` switch hosts.
-pub fn set_diverted(slot: usize, feature: u8, cids: [u16; 4]) {
+/// Set which controls of the device in `slot` are diverted, and what hosts
+/// see of them.
+pub fn set_diverted(slot: usize, feature: u8, controls: Vec<Control, REMAPS>) {
     DIVERTED.lock(|d| {
-        let d = &mut d.borrow_mut()[slot];
-        d.feature = if cids == [0; 4] { 0 } else { feature };
-        d.cids = cids;
-        d.down = false;
+        d.borrow_mut()[slot] =
+            Diverted { feature: if controls.is_empty() { 0 } else { feature }, controls, down: false };
     });
+    // A button that was held while this changed will not be reported again.
+    controls_held(slot, &[]);
 }
 
-/// When a diverted switch button went down, in milliseconds since boot
+/// When a diverted button whose hotkey is "recent" went down, in milliseconds since boot
 /// (never 0); 0 while none is held.
 static SWITCH_HELD_SINCE: AtomicU32 = AtomicU32::new(0);
 /// Holding the switch button this long opens pairing for a new host.
 const LONG_PRESS_MS: u32 = 2000;
 
-/// Called regularly: turns a long hold of a diverted switch button into
-/// "let a new Bluetooth host pair", as holding the dongle's own button does.
-pub fn switch_button_tick() {
+/// Called every 10 ms: lets a hotkey recording end, and turns a long hold of
+/// a diverted switch button into "let a new Bluetooth host pair", as holding
+/// the dongle's own button does.
+pub fn tick() {
+    if recording().is_some() {
+        let action = ROUTER.lock(|r| r.borrow_mut().tick(now_ms(), &mut Outputs));
+        act(action);
+    }
     let since = SWITCH_HELD_SINCE.load(Ordering::Relaxed);
     let now = embassy_time::Instant::now().as_millis() as u32;
     if since == 0 || now.wrapping_sub(since) < LONG_PRESS_MS {
@@ -94,22 +104,35 @@ pub fn switch_button_tick() {
     announce(format_args!("switch button held: open for a new Bluetooth host for 2 minutes"));
 }
 
-/// If `msg` reports diverted buttons that are ours, returns whether one
-/// of them has just been pressed, and whether one is held now.
-fn diverted_press(slot: usize, msg: &Message) -> Option<(bool, bool)> {
+/// If `msg` reports diverted buttons that are ours, returns those that are
+/// held now.
+fn diverted_held(slot: usize, msg: &Message) -> Option<Vec<Control, CONTROLS_HELD>> {
     DIVERTED.lock(|d| {
         let d = &mut d.borrow_mut()[slot];
         // Event 0 of the button feature: the controls that are held, two bytes each.
         if d.feature == 0 || msg[1] != d.feature || msg[2] != 0x00 {
             return None;
         }
-        let held = msg[3..11]
+        let held: Vec<Control, CONTROLS_HELD> = msg[3..11]
             .chunks_exact(2)
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .any(|cid| cid != 0 && d.cids.contains(&cid));
-        let was_held = core::mem::replace(&mut d.down, held);
-        (held || was_held).then_some((held && !was_held, held))
+            .filter_map(|cid| d.controls.iter().find(|c| c.0 == cid).copied())
+            .collect();
+        let was_down = core::mem::replace(&mut d.down, !held.is_empty());
+        (was_down || !held.is_empty()).then_some(held)
     })
+}
+
+fn controls_held(slot: usize, held: &[Control]) {
+    // Only called when something changed, so a long hold ends here; `act`
+    // starts a new one.
+    SWITCH_HELD_SINCE.store(0, Ordering::Relaxed);
+    let action = ROUTER.lock(|r| r.borrow_mut().on_controls(slot, held, now_ms(), &mut Outputs));
+    act(action);
+}
+
+fn now_ms() -> u32 {
+    embassy_time::Instant::now().as_millis() as u32
 }
 
 /// Keyboard LED state (caps lock etc.) to push to each upstream keyboard.
@@ -158,6 +181,19 @@ pub static USB_CONSOLE_STORED: AtomicBool = AtomicBool::new(false);
 /// `log on`: print events as they happen.
 pub static LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 
+/// Settings that changed and are not in flash yet. Flags and not requests in
+/// [`BLE_CMD`], which can be full while a device is slow to answer.
+pub static HOTKEYS_CHANGED: AtomicBool = AtomicBool::new(false);
+pub static AWAKE_CHANGED: AtomicBool = AtomicBool::new(false);
+pub static RADIO_CHANGED: AtomicBool = AtomicBool::new(false);
+pub static SAVE: Signal<M, ()> = Signal::new();
+
+/// Have a setting written to flash.
+pub fn save(changed: &AtomicBool) {
+    changed.store(true, Ordering::Relaxed);
+    SAVE.signal(());
+}
+
 #[derive(Clone, Copy, Debug, defmt::Format)]
 pub enum BleCmd {
     Scan { seconds: u8 },
@@ -166,8 +202,8 @@ pub enum BleCmd {
     ForgetHost { slot: u8 },
     /// Accept a new Bluetooth host for the next two minutes.
     HostPairing,
-    /// Write the settings (switch key) to flash.
-    SaveSettings,
+    /// Store the time set aside for a radio turn, then restart.
+    RadioSlot(u16),
     /// Store whether USB offers the serial console, then restart.
     UsbConsole(bool),
     /// Button remapping of the Logitech device in `slot`.
@@ -196,6 +232,8 @@ pub struct DeviceStatus {
     /// link has reported them (0 = still the 7.5-11.25 ms we asked for).
     pub interval_us: u32,
     pub latency: u16,
+    /// The controller's number for the link.
+    pub handle: u16,
     /// Input reports received since the device connected.
     pub reports: u32,
     /// Pauses of 40-400 ms between reports. A moving mouse reports every
@@ -214,6 +252,8 @@ pub struct HostStatus {
     /// the link has reported them.
     pub interval_us: u32,
     pub latency: u16,
+    /// The controller's number for the link.
+    pub handle: u16,
 }
 
 pub struct Status {
@@ -241,13 +281,14 @@ pub static STATUS: Mutex<M, RefCell<Status>> = Mutex::new(RefCell::new(Status {
             hidpp: false,
             interval_us: 0,
             latency: 0,
+            handle: 0,
             reports: 0,
             gaps: 0,
             longest_gap_ms: 0,
             last_report_ms: 0,
         }
     }; MAX_DEVICES],
-    hosts: [HostStatus { paired: false, connected: false, addr: [0; 6], interval_us: 0, latency: 0 }; MAX_BLE_HOSTS],
+    hosts: [HostStatus { paired: false, connected: false, addr: [0; 6], interval_us: 0, latency: 0, handle: 0 }; MAX_BLE_HOSTS],
     usb_ready: false,
     host_pairing: false,
     leds: [0; TARGETS],
@@ -285,10 +326,38 @@ pub fn target_name(target: u8) -> &'static str {
     NAMES.get(target as usize).copied().unwrap_or("?")
 }
 
-/// Delivers reports to the per-host queues.
+/// When each host was last sent input, in milliseconds since boot.
+static LAST_SENT_MS: [AtomicU32; TARGETS] = [const { AtomicU32::new(0) }; TARGETS];
+
+pub fn last_sent(target: u8) -> u32 {
+    LAST_SENT_MS[target as usize].load(Ordering::Relaxed)
+}
+
+/// Delivers input to the per-host queues.
 struct Outputs;
 
 impl Sink for Outputs {
+    fn send(&mut self, target: u8, out: Out) {
+        LAST_SENT_MS[target as usize].store(now_ms(), Ordering::Relaxed);
+        Queues.send(target, out);
+    }
+}
+
+/// Move the pointer of `target` for keep-awake. Not while a button is held
+/// there: that would be dragging something.
+pub fn nudge(target: u8, x: i16, y: i16) {
+    ROUTER.lock(|r| {
+        let mut r = r.borrow_mut();
+        if target != r.active() || !r.dragging() {
+            r.nudge(target, x, y, &mut Queues);
+        }
+    });
+}
+
+/// The per-host queues themselves.
+struct Queues;
+
+impl Sink for Queues {
     fn send(&mut self, target: u8, out: Out) {
         if !target_ready(target) {
             return;
@@ -331,16 +400,79 @@ pub fn active_target() -> u8 {
     ROUTER.lock(|r| r.borrow().active())
 }
 
-pub fn trigger() -> Option<Trigger> {
-    ROUTER.lock(|r| r.borrow().trigger())
+pub fn hotkeys() -> Vec<(usize, Hotkey), MAX_HOTKEYS> {
+    ROUTER.lock(|r| r.borrow().hotkeys().iter().cloned().enumerate().filter_map(|(n, h)| Some((n, h?))).collect())
 }
 
-pub fn set_trigger(trigger: Option<Trigger>) {
-    ROUTER.lock(|r| r.borrow_mut().set_trigger(trigger));
+pub fn set_hotkey(slot: usize, hotkey: Option<Hotkey>) {
+    ROUTER.lock(|r| r.borrow_mut().set_hotkey(slot, hotkey));
 }
 
-pub fn start_recording() {
-    ROUTER.lock(|r| r.borrow_mut().start_recording(&mut Outputs));
+/// Change what a hotkey does; false if there is none in that slot.
+pub fn set_hotkey_action(slot: usize, does: Does) -> bool {
+    ROUTER.lock(|r| {
+        let mut r = r.borrow_mut();
+        let Some(hotkey) = r.hotkeys()[slot].clone() else { return false };
+        r.set_hotkey(slot, Some(Hotkey { does, ..hotkey }));
+        true
+    })
+}
+
+fn free_hotkey() -> Option<usize> {
+    // The slot being recorded into is still empty, but taken.
+    ROUTER.lock(|r| {
+        let r = r.borrow();
+        let recording = r.recording();
+        r.hotkeys().iter().enumerate().position(|(n, h)| h.is_none() && Some(n) != recording)
+    })
+}
+
+/// Whether [`add_switch_hotkey`] would find a slot.
+pub fn room_for(trigger: &Trigger) -> bool {
+    hotkeys().iter().any(|(_, h)| h.trigger == *trigger) || free_hotkey().is_some()
+}
+
+/// Make pressing this trigger go to the previous host, whatever it did
+/// before. False if all hotkeys are in use.
+pub fn add_switch_hotkey(trigger: Trigger) -> bool {
+    let slot = hotkeys().iter().find(|(_, h)| h.trigger == trigger).map(|(n, _)| *n);
+    let Some(slot) = slot.or_else(free_hotkey) else { return false };
+    set_hotkey(slot, Some(Hotkey { trigger, does: Does::Switch(SwitchTo::Recent) }));
+    true
+}
+
+/// Remove the hotkeys that use a control of `device` which is gone: one, or
+/// all of them. Returns whether there were any.
+pub fn drop_control_hotkeys(device: usize, only: Option<u16>) -> bool {
+    let mut any = false;
+    for (slot, hotkey) in hotkeys() {
+        let uses = hotkey.trigger.inputs.iter().any(|i| {
+            matches!(i, Input::Control { device: d, cid } if *d as usize == device && only.is_none_or(|c| c == *cid))
+        });
+        if uses {
+            set_hotkey(slot, None);
+            any = true;
+        }
+    }
+    any
+}
+
+/// The hotkey slot being recorded into.
+pub fn recording() -> Option<usize> {
+    ROUTER.lock(|r| r.borrow().recording())
+}
+
+pub fn start_recording(does: Does) -> Result<(), &'static str> {
+    let slot = free_hotkey().ok_or("all 8 hotkeys are in use - 'hotkey clear <n>' first")?;
+    ROUTER.lock(|r| r.borrow_mut().start_recording(slot, does, now_ms(), &mut Outputs));
+    Ok(())
+}
+
+pub fn cancel_recording() {
+    if recording().is_some() {
+        ROUTER.lock(|r| r.borrow_mut().cancel_recording(&mut Outputs));
+        act(Action::RecordingFailed("cancelled"));
+    }
 }
 
 /// Feed an input report from the device in `slot` through the router.
@@ -358,31 +490,45 @@ pub fn input_report(slot: usize, layout: &Layout, report_id: u8, data: &[u8]) {
         d.reports = d.reports.wrapping_add(1);
         d.last_report_ms = now;
     });
-    let action = ROUTER.lock(|r| r.borrow_mut().on_report(slot, layout, report_id, data, &mut Outputs));
+    let action = ROUTER.lock(|r| r.borrow_mut().on_report(slot, layout, report_id, data, now as u32, &mut Outputs));
+    act(action);
+}
+
+/// Do what the router says.
+fn act(action: Action) {
     match action {
         Action::None => {}
-        Action::Switch => {
-            if let Err(e) = switch(SwitchTo::Recent) {
-                log(format_args!("switch key: {}", e));
+        Action::Hotkey { does: Does::Switch(to), button } => {
+            if button && to == SwitchTo::Recent {
+                SWITCH_HELD_SINCE.store(now_ms().max(1), Ordering::Relaxed);
+            }
+            if let Err(e) = switch(to) {
+                log(format_args!("hotkey: {}", e));
             }
         }
-        Action::Recorded(trigger) => {
-            let _ = BLE_CMD.try_send(BleCmd::SaveSettings);
-            let mut out = Console::All;
-            let _ = write!(out, "\r\nswitch key recorded: ");
-            write_trigger(&mut out, trigger);
-            let _ = out.write_str("\r\n");
-            prompt();
+        Action::Hotkey { does: Does::Awake, .. } => {
+            let mode = awake::toggle();
+            save(&AWAKE_CHANGED);
+            announce(format_args!("hotkey: keep awake {}", mode.name()));
+        }
+        Action::Recorded(slot) => {
+            save(&HOTKEYS_CHANGED);
+            event(format_args!("{{\"type\":\"recorded\",\"n\":{}}}", slot + 1));
+            announce(format_args!("hotkey {} recorded: {}", slot + 1, trigger_text(slot)));
+        }
+        Action::RecordingFailed(why) => {
+            event(format_args!("{{\"type\":\"record_failed\",\"why\":{}}}", Json(why)));
+            announce(format_args!("no hotkey recorded: {}", why));
         }
     }
 }
 
 /// The device in `slot` went away: release whatever it was holding.
 pub fn device_gone(slot: usize) {
-    ROUTER.lock(|r| r.borrow_mut().clear_device(slot, &mut Outputs));
+    let action = ROUTER.lock(|r| r.borrow_mut().clear_device(slot, now_ms(), &mut Outputs));
+    act(action);
     HIDPP.lock(|h| h.borrow_mut().set_capable(slot, false));
-    set_diverted(slot, 0, [0; 4]);
-    SWITCH_HELD_SINCE.store(0, Ordering::Relaxed);
+    set_diverted(slot, 0, Vec::new());
 }
 
 pub fn device_hidpp(slot: usize, capable: bool) {
@@ -560,16 +706,8 @@ pub fn hidpp_from_host(origin: Origin, msg: Message) -> bool {
 
 /// A HID++ message arrived from the device in `slot`.
 pub fn hidpp_from_device(slot: usize, msg: Message) {
-    if let Some((pressed, held)) = diverted_press(slot, &msg) {
-        if pressed {
-            let now = embassy_time::Instant::now().as_millis() as u32;
-            SWITCH_HELD_SINCE.store(now.max(1), Ordering::Relaxed);
-            if let Err(e) = switch(SwitchTo::Recent) {
-                log(format_args!("switch button: {}", e));
-            }
-        } else if !held {
-            SWITCH_HELD_SINCE.store(0, Ordering::Relaxed);
-        }
+    if let Some(held) = diverted_held(slot, &msg) {
+        controls_held(slot, &held);
         return;
     }
     let (origin, msg) = HIDPP.lock(|h| h.borrow().to_host(slot, active_target(), msg));
@@ -683,7 +821,7 @@ static TRACE_LOCK: Mutex<M, ()> = Mutex::new(());
 
 pub fn trace(args: fmt::Arguments<'_>) {
     use fmt::Write;
-    let mut line: heapless::String<96> = heapless::String::new();
+    let mut line: heapless::String<128> = heapless::String::new();
     let _ = write!(line, "{:>7} ", embassy_time::Instant::now().as_millis() as u32 / 100);
     let _ = line.write_fmt(args);
     let _ = line.push('\n');
@@ -744,40 +882,23 @@ pub fn write_addr(out: &mut impl Write, addr: &[u8; 6]) {
     let _ = write!(out, "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", a[5], a[4], a[3], a[2], a[1], a[0]);
 }
 
-pub fn write_trigger(out: &mut impl Write, trigger: Trigger) {
-    match trigger {
-        Trigger::Key { mods, key } => {
-            for (bit, name) in ["ctrl+", "shift+", "alt+", "gui+"].iter().enumerate() {
-                if mods & (1 << bit) != 0 {
-                    let _ = out.write_str(name);
-                }
-            }
-            match key {
-                0x04..=0x1D => {
-                    let _ = out.write_char((b'a' + key - 0x04) as char);
-                }
-                0x1E..=0x26 => {
-                    let _ = out.write_char((b'1' + key - 0x1E) as char);
-                }
-                0x3A..=0x45 => {
-                    let _ = write!(out, "F{}", key - 0x39);
-                }
-                0x47 => {
-                    let _ = out.write_str("scroll lock");
-                }
-                0x48 => {
-                    let _ = out.write_str("pause");
-                }
-                _ => {
-                    let _ = write!(out, "key 0x{:02x}", key);
-                }
-            }
-        }
-        Trigger::Button(mask) => {
-            let _ = write!(out, "mouse button {}", mask.trailing_zeros() + 1);
-        }
-        Trigger::Consumer(usage) => {
-            let _ = write!(out, "media key 0x{:03x}", usage);
-        }
+/// How the trigger of the hotkey in `slot` reads.
+fn trigger_text(slot: usize) -> String<128> {
+    hotkeys().iter().find(|(n, _)| *n == slot).map(|(_, h)| describe(&h.trigger)).unwrap_or_default()
+}
+
+/// A trigger as text, without saying that it is a double-tap.
+pub fn trigger_name(trigger: &Trigger) -> String<128> {
+    let mut text = String::new();
+    let _ = trigger.write(&mut text);
+    text
+}
+
+pub fn describe(trigger: &Trigger) -> String<128> {
+    let mut text = String::new();
+    if trigger.double {
+        let _ = text.push_str("double-tap ");
     }
+    let _ = trigger.write(&mut text);
+    text
 }

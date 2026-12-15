@@ -6,6 +6,8 @@ use core::fmt::Write;
 
 use heapless::{String, Vec};
 
+use crate::hotkey::{divert, Does, MAX_HOTKEYS};
+
 pub const PROMPT: &str = "vkm> ";
 pub const LINE_MAX: usize = 96;
 const HISTORY: usize = 4;
@@ -68,11 +70,24 @@ pub static COMMANDS: &[Node] = &[
     ),
     group(
         "hotkey",
-        "the key or button that switches hosts",
+        "keys and buttons that make the dongle switch hosts and more",
         &[
-            leaf("record", "", "the next key or button pressed becomes the switch"),
-            leaf("clear", "", "remove the switch key"),
-            leaf("show", "", "show the switch key"),
+            leaf("record", "<action>", "what is pressed next does: recent, next, usb, ble1-ble4 or awake"),
+            leaf("list", "", "show the hotkeys"),
+            leaf("set", "<n> <action>", "change what hotkey n does"),
+            leaf("clear", "<n>", "remove a hotkey"),
+            leaf("cancel", "", "stop recording"),
+        ],
+    ),
+    group(
+        "awake",
+        "keep computers awake by moving the pointer a little",
+        &[
+            leaf("off", "", ""),
+            leaf("active", "", "only the host in use"),
+            leaf("inactive", "", "only the other connected hosts"),
+            leaf("all", "", "every connected host"),
+            leaf("every", "<seconds>", "how long without input before moving it (10-600)"),
         ],
     ),
     group(
@@ -88,8 +103,18 @@ pub static COMMANDS: &[Node] = &[
         "remap the buttons of a Logitech device",
         &[
             leaf("list", "<slot>", "show the device's buttons and what they are mapped to"),
-            leaf("map", "<slot> <button> <as>", "act as another button, or 'switch' to change hosts, e.g. 'button map 1 dpi switch'"),
+            leaf("map", "<slot> <button> <as>", "act as another button, e.g. 'button map 1 dpi middle'; 'switch' diverts it and makes it a hotkey"),
+            leaf("divert", "<slot> <button> [output]", "make it usable in hotkeys; hosts see auto, f13-f24, mouse4-mouse8, mute, volume-up, ... or none"),
             leaf("clear", "<slot> <button>", "give a button its own function back"),
+        ],
+    ),
+    group(
+        "radio",
+        "timing of the Bluetooth links",
+        &[
+            leaf("measure", "[seconds]", "count the turns each link gets and misses (use the mouse meanwhile)"),
+            leaf("slot", "<microseconds>", "radio time set aside per turn (1250-7500, normally 2500); restarts the dongle"),
+            leaf("rhythm", "[on|off]", "hold mice at 7.5 ms and keyboards at 15 ms so that their turns do not collide"),
         ],
     ),
     group("log", "live event log on this console", &[leaf("on", "", ""), leaf("off", "", "")]),
@@ -134,6 +159,32 @@ pub enum SwitchTo {
     Ble(u8),
 }
 
+/// Which hosts keep-awake moves the pointer of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AwakeMode {
+    Off,
+    Active,
+    Inactive,
+    All,
+}
+
+impl AwakeMode {
+    const ALL: [AwakeMode; 4] = [AwakeMode::Off, AwakeMode::Active, AwakeMode::Inactive, AwakeMode::All];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AwakeMode::Off => "off",
+            AwakeMode::Active => "active",
+            AwakeMode::Inactive => "inactive",
+            AwakeMode::All => "all",
+        }
+    }
+
+    pub fn from_index(i: u8) -> Self {
+        *Self::ALL.get(i as usize).unwrap_or(&AwakeMode::Off)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Help,
@@ -147,17 +198,26 @@ pub enum Command {
     HostList,
     HostForget { slot: u8 },
     Switch(SwitchTo),
-    HotkeyRecord,
-    HotkeyClear,
-    HotkeyShow,
+    HotkeyRecord(Does),
+    HotkeyList,
+    HotkeySet { n: u8, does: Does },
+    HotkeyClear { n: u8 },
+    HotkeyCancel,
+    /// `None` shows the setting.
+    Awake(Option<AwakeMode>),
+    AwakeEvery { seconds: u16 },
     HidppPing { slot: u8 },
     HidppSend { slot: u8, payload: Vec<u8, 18> },
     ButtonList { slot: u8 },
     /// Make control `cid` act as control `target` (the same ID undoes it).
     /// Target [`CONTROL_SWITCH`] makes it the dongle's switch button.
+    /// A target for which `hotkey::divert::is` holds diverts it.
     ButtonMap { slot: u8, cid: u16, target: u16 },
     ButtonClear { slot: u8, cid: u16 },
     Log(bool),
+    RadioMeasure { seconds: u8 },
+    RadioSlot { us: u16 },
+    RadioRhythm(Option<bool>),
     /// `console usb [on|off]`; `None` shows the setting.
     ConsoleUsb(Option<bool>),
     Version,
@@ -176,6 +236,44 @@ fn slot(token: Option<&str>) -> Result<u8, &'static str> {
     }
 }
 
+/// What a hotkey is to do.
+fn does(token: Option<&str>) -> Result<Does, &'static str> {
+    const WHAT: &str = "expected what it does: recent, next, usb, ble1-ble4 or awake";
+    let token = token.ok_or(WHAT)?;
+    if token == "awake" {
+        return Ok(Does::Awake);
+    }
+    switch_to(token).map(Does::Switch).ok_or(WHAT)
+}
+
+fn hotkey_number(token: Option<&str>) -> Result<u8, &'static str> {
+    match number(token, "expected a hotkey number from 'hotkey list'")? {
+        n if (1..=MAX_HOTKEYS as u8).contains(&n) => Ok(n - 1),
+        _ => Err("hotkeys are numbered 1 to 8"),
+    }
+}
+
+fn switch_to(token: &str) -> Option<SwitchTo> {
+    Some(match token {
+        "recent" => SwitchTo::Recent,
+        "next" => SwitchTo::Next,
+        "usb" => SwitchTo::Usb,
+        _ => match token.strip_prefix("ble")?.parse::<u8>() {
+            Ok(n @ 1..=9) => SwitchTo::Ble(n - 1),
+            _ => return None,
+        },
+    })
+}
+
+fn on_off(token: Option<&str>, what: &'static str) -> Result<Option<bool>, &'static str> {
+    match token {
+        None => Ok(None),
+        Some("on") => Ok(Some(true)),
+        Some("off") => Ok(Some(false)),
+        _ => Err(what),
+    }
+}
+
 /// A Logitech control: a name from [`CONTROL_NAMES`] or its ID in hex.
 fn control(token: Option<&str>) -> Result<u16, &'static str> {
     const WHAT: &str = "expected a button: left, right, middle, back, forward, dpi, or a control ID in hex";
@@ -185,7 +283,8 @@ fn control(token: Option<&str>) -> Result<u16, &'static str> {
     }
     let digits = token.strip_prefix("0x").unwrap_or(token);
     match u16::from_str_radix(digits, 16) {
-        Ok(cid) if cid != 0 => Ok(cid),
+        // No real control is in the range that stands for diverted buttons.
+        Ok(cid) if cid != 0 && !divert::is(cid) => Ok(cid),
         _ => Err(WHAT),
     }
 }
@@ -217,17 +316,31 @@ pub fn parse(line: &str) -> Result<Option<Command>, &'static str> {
         ("host", Some("list")) => Command::HostList,
         ("host", Some("forget")) => Command::HostForget { slot: slot(t.next())? },
         ("host", _) => return Err("host pair | list | forget <slot>"),
-        ("switch", None | Some("next")) => Command::Switch(SwitchTo::Next),
-        ("switch", Some("recent")) => Command::Switch(SwitchTo::Recent),
-        ("switch", Some("usb")) => Command::Switch(SwitchTo::Usb),
-        ("switch", Some(host)) => match host.strip_prefix("ble").and_then(|n| n.parse::<u8>().ok()) {
-            Some(n @ 1..=9) => Command::Switch(SwitchTo::Ble(n - 1)),
-            _ => return Err("switch recent | next | usb | ble<n>"),
-        },
-        ("hotkey", Some("record")) => Command::HotkeyRecord,
-        ("hotkey", Some("clear")) => Command::HotkeyClear,
-        ("hotkey", None | Some("show")) => Command::HotkeyShow,
-        ("hotkey", _) => return Err("hotkey record | clear | show"),
+        ("switch", to) => Command::Switch(switch_to(to.unwrap_or("next")).ok_or("switch recent | next | usb | ble<n>")?),
+        // Without an action it is what the dongle's button does.
+        ("hotkey", Some("record")) => Command::HotkeyRecord(match t.next() {
+            None => Does::Switch(SwitchTo::Recent),
+            some => does(some)?,
+        }),
+        ("hotkey", None | Some("list")) => Command::HotkeyList,
+        ("hotkey", Some("set")) => Command::HotkeySet { n: hotkey_number(t.next())?, does: does(t.next())? },
+        ("hotkey", Some("clear")) => Command::HotkeyClear { n: hotkey_number(t.next())? },
+        ("hotkey", Some("cancel")) => Command::HotkeyCancel,
+        ("hotkey", _) => return Err("hotkey record <action> | list | set <n> <action> | clear <n> | cancel"),
+        ("awake", None) => Command::Awake(None),
+        ("awake", Some("every")) => {
+            const WHAT: &str = "expected a number of seconds, 10 to 600";
+            match t.next().ok_or(WHAT)?.parse::<u16>() {
+                Ok(seconds @ 10..=600) => Command::AwakeEvery { seconds },
+                _ => return Err(WHAT),
+            }
+        }
+        ("awake", Some(mode)) => Command::Awake(Some(
+            AwakeMode::ALL
+                .into_iter()
+                .find(|m| m.name() == mode)
+                .ok_or("awake off | active | inactive | all | every <seconds>")?,
+        )),
         ("hidpp", Some("ping")) => Command::HidppPing { slot: slot(t.next())? },
         ("hidpp", Some("send")) => {
             let slot = slot(t.next())?;
@@ -251,20 +364,36 @@ pub fn parse(line: &str) -> Result<Option<Command>, &'static str> {
                 other => control(other)?,
             },
         },
+        ("button", Some("divert")) => Command::ButtonMap {
+            slot: slot(t.next())?,
+            cid: control(t.next())?,
+            target: divert::parse(t.next().unwrap_or("auto"))
+                .ok_or("hosts can see it as auto, f13-f24, mouse4-mouse8, mute, volume-up, volume-down, play-pause, next-track, previous-track or none")?,
+        },
         ("button", Some("clear")) => Command::ButtonClear {
             slot: slot(t.next())?,
             cid: control(t.next())?,
         },
-        ("button", _) => return Err("button list <slot> | map <slot> <button> <as> | clear <slot> <button>"),
+        ("button", _) => return Err("button list <slot> | map <slot> <button> <as> | divert <slot> <button> [output] | clear <slot> <button>"),
         ("log", Some("on")) => Command::Log(true),
         ("log", Some("off")) => Command::Log(false),
         ("log", _) => return Err("log on | off"),
-        ("console", Some("usb")) => match t.next() {
-            None => Command::ConsoleUsb(None),
-            Some("on") => Command::ConsoleUsb(Some(true)),
-            Some("off") => Command::ConsoleUsb(Some(false)),
-            _ => return Err("console usb [on|off]"),
+        ("radio", Some("measure")) => Command::RadioMeasure {
+            seconds: match t.next() {
+                None => 10,
+                some => number(some, "expected a number of seconds")?.clamp(1, 60),
+            },
         },
+        ("radio", Some("slot")) => {
+            const WHAT: &str = "expected microseconds, 1250 to 7500";
+            match t.next().ok_or(WHAT)?.parse::<u16>() {
+                Ok(us @ 1250..=7500) => Command::RadioSlot { us },
+                _ => return Err(WHAT),
+            }
+        }
+        ("radio", Some("rhythm")) => Command::RadioRhythm(on_off(t.next(), "radio rhythm [on|off]")?),
+        ("radio", _) => return Err("radio measure [seconds] | slot <microseconds> | rhythm [on|off]"),
+        ("console", Some("usb")) => Command::ConsoleUsb(on_off(t.next(), "console usb [on|off]")?),
         ("console", _) => return Err("console usb [on|off]"),
         ("version", _) => Command::Version,
         ("reboot", _) => Command::Reboot,
@@ -580,6 +709,15 @@ mod tests {
                 if sub.arg.contains("<n>") || sub.arg.contains("<slot>") {
                     line.push_str(" 1");
                 }
+                if sub.arg.contains("<action>") {
+                    line.push_str(" recent");
+                }
+                if sub.arg.contains("<seconds>") {
+                    line.push_str(" 60");
+                }
+                if sub.arg.contains("<microseconds>") {
+                    line.push_str(" 2500");
+                }
                 if sub.arg.contains("<button>") {
                     line.push_str(" dpi");
                 }
@@ -624,6 +762,22 @@ mod tests {
         assert!(parse("button map 1 switch dpi").is_err());
         assert!(parse("button map 1 dpi").is_err());
         assert!(parse("button map 1 dpi sideways").is_err());
+        assert_eq!(
+            parse("button divert 1 dpi"),
+            Ok(Some(Command::ButtonMap { slot: 0, cid: 0x00ED, target: divert::AUTO }))
+        );
+        assert!(matches!(parse("button divert 1 dpi f13"), Ok(Some(Command::ButtonMap { target, .. })) if divert::is(target)));
+        assert!(parse("button divert 1 dpi f12").is_err());
+        assert_eq!(parse("hotkey record"), Ok(Some(Command::HotkeyRecord(Does::Switch(SwitchTo::Recent)))));
+        assert_eq!(parse("hotkey record awake"), Ok(Some(Command::HotkeyRecord(Does::Awake))));
+        assert_eq!(parse("hotkey set 8 ble3"), Ok(Some(Command::HotkeySet { n: 7, does: Does::Switch(SwitchTo::Ble(2)) })));
+        assert!(parse("hotkey set 9 ble3").is_err() && parse("hotkey set 0 usb").is_err());
+        assert!(parse("hotkey record sideways").is_err() && parse("hotkey clear").is_err());
+        assert_eq!(parse("awake inactive"), Ok(Some(Command::Awake(Some(AwakeMode::Inactive)))));
+        assert_eq!(parse("awake every 600"), Ok(Some(Command::AwakeEvery { seconds: 600 })));
+        assert!(parse("awake every 5").is_err() && parse("awake maybe").is_err());
+        assert_eq!(parse("radio slot 2500"), Ok(Some(Command::RadioSlot { us: 2500 })));
+        assert!(parse("radio slot 100").is_err() && parse("radio rhythm maybe").is_err());
         assert_eq!(control_name(0x0053), Some("back"));
         assert!(parse("frobnicate").is_err());
     }
