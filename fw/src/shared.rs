@@ -254,6 +254,8 @@ pub struct HostStatus {
     pub latency: u16,
     /// The controller's number for the link.
     pub handle: u16,
+    /// Whether the host has asked for (keyboard, mouse) input.
+    pub listens: (bool, bool),
 }
 
 pub struct Status {
@@ -288,7 +290,7 @@ pub static STATUS: Mutex<M, RefCell<Status>> = Mutex::new(RefCell::new(Status {
             last_report_ms: 0,
         }
     }; MAX_DEVICES],
-    hosts: [HostStatus { paired: false, connected: false, addr: [0; 6], interval_us: 0, latency: 0, handle: 0 }; MAX_BLE_HOSTS],
+    hosts: [HostStatus { paired: false, connected: false, addr: [0; 6], interval_us: 0, latency: 0, handle: 0, listens: (false, false) }; MAX_BLE_HOSTS],
     usb_ready: false,
     host_pairing: false,
     leds: [0; TARGETS],

@@ -22,8 +22,13 @@ use crate::shared::{self, Console};
 /// The controller sets this much time aside for every turn of every link.
 /// Its own default is 7.5 ms, so that two devices at 11.25 ms already ask
 /// for more than there is, and turns that overlap are dropped. A keyboard
-/// or mouse report takes well under a millisecond.
-pub const SLOT_US_DEFAULT: u16 = 2500;
+/// or mouse report takes well under a millisecond, and a link with more to
+/// say goes on while nobody else needs the radio.
+///
+/// Measured with a trackball at 11.25 ms, and a keyboard and the host in use
+/// at 15 ms: at 2.5 ms the trackball missed 25 to 50 % of its turns and the
+/// host 33 to 67 %; at 1.25 ms the trackball 25 % and the host none.
+pub const SLOT_US_DEFAULT: u16 = 1250;
 pub static SLOT_US: AtomicU16 = AtomicU16::new(SLOT_US_DEFAULT);
 
 /// Ask devices for rhythms that are multiples of each other.

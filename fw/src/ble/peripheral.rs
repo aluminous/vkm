@@ -308,6 +308,9 @@ async fn session(ctx: &Ctx<'_>, server: &Server<'_>, conn: &GattConnection<'_, '
         if let Some(view) = saved.as_ref().and_then(|raw| ClientAttTableView::try_from_raw(raw).ok()) {
             server.set_client_att_table(raw, &view);
         }
+        if !server.hid.keyboard.should_notify(conn) && !server.hid.mouse.should_notify(conn) {
+            assume_subscribed(server, raw);
+        }
     }
 
     // Set once the link is encrypted and the host has a slot.
@@ -329,7 +332,7 @@ async fn session(ctx: &Ctx<'_>, server: &Server<'_>, conn: &GattConnection<'_, '
             events(ctx, server, conn, known, setup, &slot, &ready, config_id, &talked),
             outputs(server, conn, &ready),
             kicked,
-            timing(ctx, raw, &slot, &talked),
+            timing(ctx, server, conn, &slot, &talked),
         ),
         config_output(server, conn, config_id),
     )
@@ -377,7 +380,14 @@ const LATENCY_DISABLE: u8 = 1;
 /// the host starts receiving input, or asks us something, the dongle just
 /// stops skipping. Nothing has to be agreed with the host at that point,
 /// so a switch takes effect at once.
-async fn timing(ctx: &Ctx<'_>, conn: &Connection<'_, Pool>, slot: &Cell<Option<usize>>, talked: &Cell<Option<u32>>) {
+async fn timing(
+    ctx: &Ctx<'_>,
+    server: &Server<'_>,
+    gatt: &GattConnection<'_, '_, Pool>,
+    slot: &Cell<Option<usize>>,
+    talked: &Cell<Option<u32>>,
+) {
+    let conn = gatt.raw();
     // A host that is reading our services or using the configuration
     // stream gets full attention until it has been quiet this long: with
     // skipped turns every question it asks would take up to half a second.
@@ -394,6 +404,9 @@ async fn timing(ctx: &Ctx<'_>, conn: &Connection<'_, Pool>, slot: &Cell<Option<u
             shared::with_status(|s| s.hosts[slot].handle = conn.handle().raw());
         }
         connected += 1;
+        // Input for a host that has not asked for it goes nowhere.
+        let listens = (server.hid.keyboard.should_notify(gatt), server.hid.mouse.should_notify(gatt));
+        shared::with_status(|s| s.hosts[slot].listens = listens);
         let now = embassy_time::Instant::now().as_millis() as u32;
         let talking = talked.get().is_some_and(|at| now.wrapping_sub(at) < TALKING_MS);
         let skip = !(talking || connected < SETTLE_TICKS || shared::active_target() == slot as u8 + 1);
@@ -448,6 +461,9 @@ async fn events(
     // Whoever connects while pairing is open may use the configuration stream.
     let pairing_open = setup || shared::read_status(|s| s.host_pairing);
     let mut config_line: String<{ vkm_core::console::LINE_MAX }> = String::new();
+    // The host wrote something, possibly its subscriptions, and they have
+    // not been stored. It may do so before it is paired and has a slot.
+    let mut unsaved = false;
     loop {
         let event = conn.next().await;
         match event {
@@ -578,9 +594,8 @@ async fn events(
                         host_ready(known, slot, ready);
                     }
                 }
-                let mut wrote = false;
                 if let GattEvent::Write(write) = &event {
-                    wrote = true;
+                    unsaved = true;
                     let handle = write.handle();
                     write.with_data(|_, data| {
                         if handle == server.hid.keyboard_leds.handle {
@@ -622,21 +637,40 @@ async fn events(
                 match event.accept() {
                     Ok(reply) => {
                         reply.send().await;
-
                     }
                     Err(e) => {
                         defmt::warn!("gatt reply failed: {}", e);
                     }
                 }
-                // A write may have switched notifications on or off:
-                // remember that for the next time this host connects.
-                if let (true, Some(slot)) = (wrote, slot.get()) {
-                    save_subscriptions(ctx, server, raw, slot).await;
-                }
             }
             _ => {}
         }
+        // A write may have switched notifications on or off: remember that
+        // for the next time this host connects.
+        if let (true, Some(slot)) = (unsaved, slot.get()) {
+            unsaved = false;
+            save_subscriptions(ctx, server, raw, slot).await;
+        }
     }
+}
+
+/// For a paired host without a subscription to any input on record. Hosts ask
+/// for input once, when they pair, and rely on us to remember it. If power was
+/// lost before that reached flash, the host would stay connected and silent
+/// until it is paired again. Input is the only reason to pair with us, so take
+/// it that the host wants it.
+fn assume_subscribed(server: &Server<'_>, conn: &Connection<'_, Pool>) {
+    let Some(mut table) = server.get_client_att_table(conn) else {
+        return;
+    };
+    let hid = &server.hid;
+    for cccd in [hid.keyboard.cccd_handle, hid.mouse.cccd_handle, hid.consumer.cccd_handle, hid.hidpp_in.cccd_handle] {
+        if let Some(cccd) = cccd {
+            let _ = table.write(cccd, 0, &[1, 0]);
+        }
+    }
+    server.set_client_att_table(conn, &table.view());
+    shared::trace(format_args!("no subscriptions on record: assuming input is wanted"));
 }
 
 async fn save_subscriptions(ctx: &Ctx<'_>, server: &Server<'_>, conn: &Connection<'_, Pool>, slot: usize) {

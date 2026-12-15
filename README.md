@@ -309,9 +309,13 @@ reconnection of devices that are away. So the dongle keeps idle links quiet:
   configurator), it listens at every turn. That choice is the dongle's own
   and needs no agreement with the host, so it changes at once when you
   switch. `status` shows what each host agreed to.
-- Each turn of a link has 2.5 ms set aside (`radio slot`). The radio
+- Each turn of a link has 1.25 ms set aside (`radio slot`). The radio
   controller's default is 7.5 ms: two devices at 11.25 ms would ask for more
-  than there is, and turns that overlap are dropped.
+  than there is, and turns that overlap are dropped. Measured with a trackball,
+  a keyboard and one Bluetooth host: at 7.5 ms, with input going to USB, the
+  trackball missed about half of its turns. With input going to the Bluetooth
+  host, 2.5 ms cost the trackball 25-50 % and the host 33-67 %; 1.25 ms cost
+  the trackball 25 % and the host none.
 - `radio rhythm on` (off by default, experimental) asks mice for 7.5 ms and
   keyboards for 15 ms. Rhythms that are multiples of each other keep their
   distance; 11.25 and 15 ms collide regularly. A device is asked once, and if

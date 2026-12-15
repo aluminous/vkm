@@ -330,6 +330,14 @@ fn hosts(out: &mut Console) {
                 let us = host.interval_us;
                 let _ = write!(out, ", {}.{:02} ms, latency {}", us / 1000, us % 1000 / 10, host.latency);
             }
+            if host.connected {
+                let _ = out.write_str(match host.listens {
+                    (true, true) => "",
+                    (true, false) => "; has not asked for mouse input",
+                    (false, true) => "; has not asked for keyboard input",
+                    (false, false) => "; has not asked for input - remove it on both sides and pair again",
+                });
+            }
             let _ = out.write_str("\r\n");
         }
         let _ = out.write_str("   queue overflows:");
