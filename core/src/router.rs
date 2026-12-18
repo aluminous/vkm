@@ -192,6 +192,24 @@ impl<const D: usize> Router<D> {
         self.sent.buttons != 0
     }
 
+    /// Whether the active host sees anything held.
+    pub fn holding(&self) -> bool {
+        self.sent != Merged::default()
+    }
+
+    /// Press a key (or modifier) on any host, or let go of it again, without
+    /// it counting as input. Letting go leaves the host with what is held
+    /// for it by then, whichever host is active by then.
+    pub fn press(&mut self, target: u8, key: u8, down: bool, sink: &mut impl Sink) {
+        let mut report = if target == self.active { self.sent.keyboard } else { KeyboardReport::default() };
+        match key {
+            _ if !down => {}
+            0xE0..=0xE7 => report.modifiers |= 1 << (key - 0xE0),
+            _ => add_key(&mut report.keys, key),
+        }
+        sink.send(target, Out::Keyboard(report));
+    }
+
     /// Move the pointer of any host a little, without it counting as input.
     pub fn nudge(&mut self, target: u8, x: i16, y: i16, sink: &mut impl Sink) {
         let buttons = if target == self.active { self.sent.buttons } else { 0 };
@@ -709,6 +727,27 @@ mod tests {
         r.nudge(1, 2, -1, &mut log);
         let moved = |buttons| Out::Mouse(MouseReport { buttons, x: 2, y: -1, ..Default::default() });
         assert_eq!(log.take(), vec![(0, moved(1)), (1, moved(0))]);
+    }
+
+    #[test]
+    fn own_key_presses_leave_what_is_held_alone() {
+        let layout = parse(&BLE_REPORT_MAP);
+        let mut r: Router<1> = Router::new();
+        let mut log = Log::default();
+        let keys = |modifiers, key| {
+            Out::Keyboard(KeyboardReport { modifiers, keys: [key, 0, 0, 0, 0, 0] })
+        };
+        assert!(!r.holding());
+        r.press(0, 0xE1, true, &mut log);
+        r.press(1, 0x68, true, &mut log);
+        assert_eq!(log.take(), vec![(0, keys(2, 0)), (1, keys(0, 0x68))]);
+        // Somebody types before it is let go of.
+        r.on_report(0, &layout, 1, &key_report(0, &[4]), 0, &mut log);
+        assert!(r.holding());
+        log.take();
+        r.press(0, 0xE1, false, &mut log);
+        r.press(1, 0x68, false, &mut log);
+        assert_eq!(log.take(), vec![(0, keys(0, 4)), (1, keys(0, 0))]);
     }
 
     #[test]

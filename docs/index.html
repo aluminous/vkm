@@ -157,11 +157,12 @@
       <div class="row wrap">
         <span class="what"><span class="name">Keep hosts awake</span></span>
         <select id="awake-mode" aria-label="Which hosts to keep awake"></select>
+        <select id="awake-with" aria-label="What to keep them awake with"></select>
         <input type="number" id="awake-seconds" min="10" max="600" step="1" aria-label="Seconds">
         <span class="detail">seconds</span>
       </div>
-      <p class="note">Moves the pointer a few pixels and back when a host has received nothing for about
-        that long. A computer kept awake may also not lock itself.</p>
+      <p class="note">A host that has received nothing for about that long gets a pointer movement of a few
+        pixels and back, or a tap of a key. A computer kept awake may also not lock itself.</p>
     </section>
 
     <section id="radio-panel" hidden>
@@ -291,7 +292,11 @@ const HOTKEY_ACTIONS = [
 ];
 const AWAKE_MODES = [
   ["off", "Off"], ["active", "Only the host in use"],
-  ["inactive", "Only the other hosts"], ["all", "All connected hosts"],
+  ["dynamic", "Other hosts while one is in use"], ["all", "All connected hosts"],
+];
+const AWAKE_INPUTS = [
+  ["mouse", "Mouse move"], ["key ctrl", "Ctrl key"], ["key shift", "Shift key"],
+  ...Array.from({ length: 12 }, (_, i) => ["key f" + (13 + i), "F" + (13 + i) + " key"]),
 ];
 // What a diverted button can be sent to the host as ("auto" is offered separately).
 const BUTTON_OUTPUTS = [
@@ -447,6 +452,15 @@ function renderStatus() {
   if (status.awake) {
     sync($("awake-mode"), status.awake.mode);
     sync($("awake-seconds"), status.awake.seconds);
+    const input = status.awake.with;   // not there before this could be chosen
+    $("awake-with").hidden = !input;
+    if (input) {
+      // One chosen on the console.
+      if (![...$("awake-with").options].some((o) => o.value === input)) {
+        $("awake-with").append(el("option", { value: input }, input));
+      }
+      sync($("awake-with"), input);
+    }
   }
   $("radio-panel").hidden = !status.radio;
   if (status.radio) {
@@ -672,10 +686,12 @@ $("record").onclick = () => {
 $("record-cancel").onclick = () => { send("hotkey cancel"); showRecording(false); };
 for (const [value, label] of AWAKE_MODES) $("awake-mode").append(el("option", { value }, label));
 $("awake-mode").onchange = () => { send("awake " + $("awake-mode").value); $("awake-mode").blur(); };
+for (const [value, label] of AWAKE_INPUTS) $("awake-with").append(el("option", { value }, label));
+$("awake-with").onchange = () => { send("awake with " + $("awake-with").value); $("awake-with").blur(); };
 $("awake-seconds").onchange = () => {
   const seconds = Math.round(Number($("awake-seconds").value));
   if (seconds >= 10 && seconds <= 600) send("awake every " + seconds);
-  else $("awake-seconds").value = status && status.awake ? status.awake.seconds : 60;
+  else $("awake-seconds").value = status && status.awake ? status.awake.seconds : 30;
 };
 $("rhythm-toggle").onclick = () => {
   if (status && status.radio) send("radio rhythm " + (status.radio.rhythm ? "off" : "on"));

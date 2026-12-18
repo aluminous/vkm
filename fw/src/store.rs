@@ -76,6 +76,13 @@ pub struct Awake {
 
 impl PostcardValue<'_> for Awake {}
 
+/// What hosts are kept awake with (`AwakeWith` as a byte). Apart from
+/// [`Awake`], which earlier firmware wrote without it.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct AwakeInput(pub u8);
+
+impl PostcardValue<'_> for AwakeInput {}
+
 /// See `ble::radio`.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Radio {
@@ -101,6 +108,7 @@ pub enum Key {
     UsbConsole,
     Hotkeys,
     Awake,
+    AwakeInput,
     Radio,
     Device(usize),
     Host(usize),
@@ -117,6 +125,7 @@ impl Key {
             Key::Hotkeys => 0x04,
             Key::Awake => 0x05,
             Key::Radio => 0x06,
+            Key::AwakeInput => 0x07,
             Key::Device(n) => 0x10 + n as u8,
             Key::Host(n) => 0x20 + n as u8,
             Key::Buttons(n) => 0x30 + n as u8,
@@ -226,6 +235,16 @@ impl Store {
     pub async fn save_awake(&mut self, awake: &Awake) {
         if self.map.store_item(&mut self.buf, &Key::Awake.raw(), awake).await.is_err() {
             defmt::error!("store: could not write the keep-awake setting");
+        }
+    }
+
+    pub async fn awake_input(&mut self) -> Option<AwakeInput> {
+        self.map.fetch_item::<AwakeInput>(&mut self.buf, &Key::AwakeInput.raw()).await.ok().flatten()
+    }
+
+    pub async fn save_awake_input(&mut self, input: &AwakeInput) {
+        if self.map.store_item(&mut self.buf, &Key::AwakeInput.raw(), input).await.is_err() {
+            defmt::error!("store: could not write the keep-awake input");
         }
     }
 

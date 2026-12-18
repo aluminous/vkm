@@ -118,6 +118,11 @@ pub fn execute(mut out: Console, line: &str) {
             shared::save(&shared::AWAKE_CHANGED);
             keep_awake(out);
         }
+        Command::AwakeWith(with) => {
+            awake::set_with(with);
+            shared::save(&shared::AWAKE_CHANGED);
+            keep_awake(out);
+        }
         Command::RadioMeasure { seconds } => {
             let _ = write!(out, "counting for {seconds} s - use the mouse and keyboard meanwhile\r\n");
             radio::MEASURE.signal(seconds);
@@ -207,7 +212,9 @@ fn hotkeys(out: &mut Console) {
 }
 
 fn keep_awake(out: &mut Console) {
-    let _ = write!(out, "keep awake: {}, after about {} s\r\n", awake::mode().name(), awake::seconds());
+    let _ = write!(out, "keep awake: {}, after about {} s, with ", awake::mode().name(), awake::seconds());
+    let _ = awake::with().write(out);
+    let _ = out.write_str("\r\n");
 }
 
 fn status(out: &mut Console) {
@@ -298,11 +305,16 @@ fn json_status(out: &mut Console) {
     }
     let _ = write!(
         out,
-        "],\"hotkey_max\":{},\"recording\":{},\"awake\":{{\"mode\":\"{}\",\"seconds\":{}}},\"radio\":{{\"slot_us\":{},\"rhythm\":{}}}}}\r\n",
+        "],\"hotkey_max\":{},\"recording\":{},\"awake\":{{\"mode\":\"{}\",\"seconds\":{},\"with\":\"",
         MAX_HOTKEYS,
         shared::recording().map_or(0, |n| n + 1),
         awake::mode().name(),
-        awake::seconds(),
+        awake::seconds()
+    );
+    let _ = awake::with().write(out);
+    let _ = write!(
+        out,
+        "\"}},\"radio\":{{\"slot_us\":{},\"rhythm\":{}}}}}\r\n",
         radio::SLOT_US.load(Ordering::Relaxed),
         radio::RHYTHM.load(Ordering::Relaxed)
     );

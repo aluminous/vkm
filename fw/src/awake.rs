@@ -1,19 +1,22 @@
-//! Keep-awake: moves the pointer of a host a little when it has received
-//! nothing for a while, so that the computer does not go to sleep.
+//! Keep-awake: moves the pointer of a host a little, or taps a key there,
+//! when it has received nothing for a while, so that the computer does not go
+//! to sleep.
 
 use core::sync::atomic::{AtomicU16, AtomicU8, Ordering};
 
 use embassy_time::{Instant, Timer};
 use heapless::Vec;
-use vkm_core::console::AwakeMode;
+use vkm_core::awake::{AwakeMode, AwakeWith};
 
 use crate::csprng::random;
 use crate::shared::{self, TARGETS};
 
-static MODE: AtomicU8 = AtomicU8::new(AwakeMode::Off as u8);
+static MODE: AtomicU8 = AtomicU8::new(AwakeMode::Dynamic as u8);
 /// What the hotkey turns on: the mode last used.
-static LAST_MODE: AtomicU8 = AtomicU8::new(AwakeMode::Active as u8);
-static SECONDS: AtomicU16 = AtomicU16::new(60);
+static LAST_MODE: AtomicU8 = AtomicU8::new(AwakeMode::Dynamic as u8);
+/// An `AwakeWith` as stored; 0 is the mouse.
+static WITH: AtomicU8 = AtomicU8::new(0);
+static SECONDS: AtomicU16 = AtomicU16::new(30);
 /// Flashes of the colour LED still to show after the hotkey was used.
 pub static FLASHES: AtomicU8 = AtomicU8::new(0);
 
@@ -27,6 +30,14 @@ pub fn last_mode() -> AwakeMode {
 
 pub fn seconds() -> u16 {
     SECONDS.load(Ordering::Relaxed)
+}
+
+pub fn with() -> AwakeWith {
+    AwakeWith::from_byte(WITH.load(Ordering::Relaxed))
+}
+
+pub fn set_with(with: AwakeWith) {
+    WITH.store(with.to_byte(), Ordering::Relaxed);
 }
 
 pub fn set_mode(mode: AwakeMode) {
@@ -80,6 +91,14 @@ async fn nudge(target: u8) {
     }
 }
 
+/// Taps `key` on `target`.
+async fn tap(target: u8, key: u8) {
+    if shared::awake_press(target, key) {
+        Timer::after_millis(30 + (random() % 40) as u64).await;
+        shared::awake_release(target, key);
+    }
+}
+
 /// The wait differs a little every time, in percent of the setting.
 fn vary() -> u32 {
     75 + random() % 51
@@ -95,19 +114,20 @@ pub async fn task() -> ! {
         let mode = mode();
         for target in 0..TARGETS as u8 {
             let i = target as usize;
-            let chosen = match mode {
-                AwakeMode::Off => false,
-                AwakeMode::Active => target == shared::active_target(),
-                AwakeMode::Inactive => target != shared::active_target(),
-                AwakeMode::All => true,
-            };
-            if !chosen || !shared::target_ready(target) {
+            if !shared::target_ready(target) {
                 continue;
             }
             let now = Instant::now().as_millis() as u32;
-            let quiet = now.wrapping_sub(shared::last_sent(target)).min(now.wrapping_sub(moved[i]));
-            if quiet >= seconds() as u32 * 10 * percent[i] {
-                nudge(target).await;
+            let ago = |target: u8| now.wrapping_sub(shared::last_sent(target));
+            let quiet = ago(target).min(now.wrapping_sub(moved[i]));
+            let input = (0..TARGETS as u8).map(ago).min().unwrap_or(u32::MAX);
+            let wait = seconds() as u32 * 10 * percent[i];
+            if mode.due(target == shared::active_target(), quiet, input, wait) {
+                match with() {
+                    AwakeWith::Mouse => nudge(target).await,
+                    AwakeWith::Key(key) => tap(target, key).await,
+                }
+                shared::log(format_args!("keep awake: {}", shared::target_name(target)));
                 moved[i] = Instant::now().as_millis() as u32;
                 percent[i] = vary();
             }

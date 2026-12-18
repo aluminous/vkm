@@ -356,6 +356,24 @@ pub fn nudge(target: u8, x: i16, y: i16) {
     });
 }
 
+/// Press a key on `target` for keep-awake. Not, and false, while anything is
+/// held there: a modifier would turn it into something else.
+pub fn awake_press(target: u8, key: u8) -> bool {
+    ROUTER.lock(|r| {
+        let mut r = r.borrow_mut();
+        let free = target != r.active() || !r.holding();
+        if free {
+            r.press(target, key, true, &mut Queues);
+        }
+        free
+    })
+}
+
+/// Let go of it again.
+pub fn awake_release(target: u8, key: u8) {
+    ROUTER.lock(|r| r.borrow_mut().press(target, key, false, &mut Queues));
+}
+
 /// The per-host queues themselves.
 struct Queues;
 

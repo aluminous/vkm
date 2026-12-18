@@ -4,6 +4,7 @@
 //! Everything here is `no_std` and unit-tested on the host (`cargo test`).
 #![cfg_attr(not(test), no_std)]
 
+pub mod awake;
 pub mod console;
 pub mod descriptor;
 pub mod hidpp;

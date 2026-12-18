@@ -172,7 +172,7 @@ First-time setup:
 | `host pair` / `list` / `forget <slot>` | Bluetooth hosts |
 | `switch [recent\|next\|usb\|ble1…ble4]` | choose where input goes; `recent` is what the button does |
 | `hotkey record <action>` / `list` / `set <n> <action>` / `clear <n>` / `cancel` | hotkeys; actions are `recent`, `next`, `usb`, `ble1`…`ble4` and `awake` (keep-awake on or off) |
-| `awake off\|active\|inactive\|all` / `every <seconds>` | keep computers awake |
+| `awake off\|active\|dynamic\|all` / `every <seconds>` / `with mouse` / `with key [name]` | keep computers awake, see [Keep-awake](#keep-awake) |
 | `button list <slot>` / `map <slot> <button> <as>` / `clear <slot> <button>` | remap a Logitech device's buttons (HID++): `button map 1 dpi middle` makes one button act as another; stored and sent again on every connect |
 | `button divert <slot> <button> [output]` | make such a button usable in hotkeys, and choose what hosts see of it; `button map 1 dpi switch` diverts it and adds the hotkey in one go |
 | `radio measure [seconds]` / `slot <microseconds>` / `rhythm [on\|off]` | timing of the links, see [Radio time](#radio-time) |
@@ -216,10 +216,25 @@ hotkey by itself is not sent as well.
 
 ### Keep-awake
 
-A computer that has received nothing from the dongle for about a minute gets a
-random pointer movement of a few pixels and back. `active` does this for the
-host in use, `inactive` for the other connected hosts. Such a computer may not
-lock its screen either.
+A computer that has received nothing from the dongle for a while (`awake
+every`, about 30 seconds) gets a little input of the dongle's own:
+
+| | Which computers |
+| --- | --- |
+| `awake dynamic` | the connected hosts not in use, for as long as the one in use gets input. They stay awake while you work on another one, and all can go to sleep when you leave. This is the default |
+| `awake active` | the host in use |
+| `awake all` | every connected host, whether anyone is there or not |
+| `awake off` | none |
+
+`awake with mouse`, the default, moves the pointer a few pixels in random steps
+and back. `awake with key` taps Ctrl, and `awake with key <name>` another key:
+`shift`, `alt`, `gui`, `f13` to `f24`, or any usage of the HID keyboard page in
+hex (`0x47`). Repeated Shift taps may bring up Sticky Keys on Windows, and `gui`
+opens the Start menu there. Neither is sent to the host in use
+while you hold a mouse button, nor a key tap while you hold anything.
+
+A computer kept awake may not lock its screen either, and one that you put to
+sleep yourself may wake up again if it stays connected.
 
 ## Web configurator
 

@@ -20,12 +20,13 @@ use embassy_sync::signal::Signal;
 use embassy_time::Timer;
 use static_cell::StaticCell;
 use trouble_host::prelude::*;
-use vkm_core::console::{AwakeMode, CONTROL_SWITCH};
+use vkm_core::awake::{AwakeMode, AwakeWith};
+use vkm_core::console::CONTROL_SWITCH;
 use vkm_core::hotkey::{Does, Hotkey, Trigger, MAX_HOTKEYS};
 
 use crate::awake;
 use crate::shared::{self, BleCmd, BLE_CMD, MAX_BLE_HOSTS, MAX_DEVICES};
-use crate::store::{Awake, ButtonMaps, Hotkeys, Key, PeerRecord, Radio, RecentOrder, Store};
+use crate::store::{Awake, AwakeInput, ButtonMaps, Hotkeys, Key, PeerRecord, Radio, RecentOrder, Store};
 
 mod buttons;
 mod central;
@@ -133,6 +134,9 @@ pub async fn run(controller: Ctrl, store: Store, address: Address) -> ! {
             awake::set_mode(AwakeMode::from_index(awake.last_mode));
             awake::set_mode(AwakeMode::from_index(awake.mode));
             awake::set_seconds(awake.seconds);
+        }
+        if let Some(input) = store.awake_input().await {
+            awake::set_with(AwakeWith::from_byte(input.0));
         }
         if let Some(radio) = store.radio().await {
             radio::SLOT_US.store(radio.slot_us.clamp(1250, 7500), Ordering::Relaxed);
@@ -256,7 +260,9 @@ async fn save_changed(ctx: &Ctx<'_>) {
             last_mode: awake::last_mode() as u8,
             seconds: awake::seconds(),
         };
-        ctx.store.lock().await.save_awake(&awake).await;
+        let mut store = ctx.store.lock().await;
+        store.save_awake(&awake).await;
+        store.save_awake_input(&AwakeInput(awake::with().to_byte())).await;
     }
     if shared::RADIO_CHANGED.swap(false, Ordering::Relaxed) {
         save_radio(ctx).await;

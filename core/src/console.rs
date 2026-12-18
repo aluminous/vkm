@@ -6,6 +6,7 @@ use core::fmt::Write;
 
 use heapless::{String, Vec};
 
+use crate::awake::{AwakeMode, AwakeWith};
 use crate::hotkey::{divert, Does, MAX_HOTKEYS};
 
 pub const PROMPT: &str = "vkm> ";
@@ -81,13 +82,14 @@ pub static COMMANDS: &[Node] = &[
     ),
     group(
         "awake",
-        "keep computers awake by moving the pointer a little",
+        "keep computers awake with a little input",
         &[
             leaf("off", "", ""),
             leaf("active", "", "only the host in use"),
-            leaf("inactive", "", "only the other connected hosts"),
+            leaf("dynamic", "", "the other connected hosts, while the one in use gets input"),
             leaf("all", "", "every connected host"),
-            leaf("every", "<seconds>", "how long without input before moving it (10-600)"),
+            leaf("every", "<seconds>", "how long without input before they get some (10-600)"),
+            leaf("with", "mouse | key [name]", "what they get: a small pointer movement, or a tap of ctrl, shift, alt, gui, f13-f24 or 0x.."),
         ],
     ),
     group(
@@ -159,32 +161,6 @@ pub enum SwitchTo {
     Ble(u8),
 }
 
-/// Which hosts keep-awake moves the pointer of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AwakeMode {
-    Off,
-    Active,
-    Inactive,
-    All,
-}
-
-impl AwakeMode {
-    const ALL: [AwakeMode; 4] = [AwakeMode::Off, AwakeMode::Active, AwakeMode::Inactive, AwakeMode::All];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            AwakeMode::Off => "off",
-            AwakeMode::Active => "active",
-            AwakeMode::Inactive => "inactive",
-            AwakeMode::All => "all",
-        }
-    }
-
-    pub fn from_index(i: u8) -> Self {
-        *Self::ALL.get(i as usize).unwrap_or(&AwakeMode::Off)
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Help,
@@ -206,6 +182,7 @@ pub enum Command {
     /// `None` shows the setting.
     Awake(Option<AwakeMode>),
     AwakeEvery { seconds: u16 },
+    AwakeWith(AwakeWith),
     HidppPing { slot: u8 },
     HidppSend { slot: u8, payload: Vec<u8, 18> },
     ButtonList { slot: u8 },
@@ -335,11 +312,19 @@ pub fn parse(line: &str) -> Result<Option<Command>, &'static str> {
                 _ => return Err(WHAT),
             }
         }
+        ("awake", Some("with")) => Command::AwakeWith(match (t.next(), t.next()) {
+            (Some("mouse"), None) => AwakeWith::Mouse,
+            (Some("key"), None) => AwakeWith::CTRL,
+            (Some("key"), Some(name)) => {
+                AwakeWith::parse_key(name).ok_or("expected a key: ctrl, shift, alt, gui, f13-f24 or a usage in hex (0x..)")?
+            }
+            _ => return Err("awake with mouse | key [name]"),
+        }),
         ("awake", Some(mode)) => Command::Awake(Some(
             AwakeMode::ALL
                 .into_iter()
                 .find(|m| m.name() == mode)
-                .ok_or("awake off | active | inactive | all | every <seconds>")?,
+                .ok_or("awake off | active | dynamic | all | every <seconds> | with mouse | with key [name]")?,
         )),
         ("hidpp", Some("ping")) => Command::HidppPing { slot: slot(t.next())? },
         ("hidpp", Some("send")) => {
@@ -721,6 +706,9 @@ mod tests {
                 if sub.arg.contains("<button>") {
                     line.push_str(" dpi");
                 }
+                if sub.arg.contains("mouse |") {
+                    line.push_str(" mouse");
+                }
                 if sub.arg.contains("<as>") {
                     line.push_str(" middle");
                 }
@@ -773,7 +761,11 @@ mod tests {
         assert_eq!(parse("hotkey set 8 ble3"), Ok(Some(Command::HotkeySet { n: 7, does: Does::Switch(SwitchTo::Ble(2)) })));
         assert!(parse("hotkey set 9 ble3").is_err() && parse("hotkey set 0 usb").is_err());
         assert!(parse("hotkey record sideways").is_err() && parse("hotkey clear").is_err());
-        assert_eq!(parse("awake inactive"), Ok(Some(Command::Awake(Some(AwakeMode::Inactive)))));
+        assert_eq!(parse("awake dynamic"), Ok(Some(Command::Awake(Some(AwakeMode::Dynamic)))));
+        assert_eq!(parse("awake with mouse"), Ok(Some(Command::AwakeWith(AwakeWith::Mouse))));
+        assert_eq!(parse("awake with key"), Ok(Some(Command::AwakeWith(AwakeWith::CTRL))));
+        assert_eq!(parse("awake with key f15"), Ok(Some(Command::AwakeWith(AwakeWith::Key(0x6A)))));
+        assert!(parse("awake with").is_err() && parse("awake with key f1").is_err());
         assert_eq!(parse("awake every 600"), Ok(Some(Command::AwakeEvery { seconds: 600 })));
         assert!(parse("awake every 5").is_err() && parse("awake maybe").is_err());
         assert_eq!(parse("radio slot 2500"), Ok(Some(Command::RadioSlot { us: 2500 })));
