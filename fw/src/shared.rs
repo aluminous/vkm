@@ -200,6 +200,8 @@ pub enum BleCmd {
     PairDevice { entry: u8 },
     ForgetDevice { slot: u8 },
     ForgetHost { slot: u8 },
+    /// Turn a paired host away, or let it back in.
+    EnableHost { slot: u8, on: bool },
     /// Accept a new Bluetooth host for the next two minutes.
     HostPairing,
     /// Store the time set aside for a radio turn, then restart.
@@ -247,6 +249,8 @@ pub struct DeviceStatus {
 pub struct HostStatus {
     pub paired: bool,
     pub connected: bool,
+    /// Paired, but turned away when it connects.
+    pub disabled: bool,
     pub addr: [u8; 6],
     /// Connection interval in microseconds and peripheral latency, once
     /// the link has reported them.
@@ -290,7 +294,7 @@ pub static STATUS: Mutex<M, RefCell<Status>> = Mutex::new(RefCell::new(Status {
             last_report_ms: 0,
         }
     }; MAX_DEVICES],
-    hosts: [HostStatus { paired: false, connected: false, addr: [0; 6], interval_us: 0, latency: 0, handle: 0, listens: (false, false) }; MAX_BLE_HOSTS],
+    hosts: [HostStatus { paired: false, connected: false, disabled: false, addr: [0; 6], interval_us: 0, latency: 0, handle: 0, listens: (false, false) }; MAX_BLE_HOSTS],
     usb_ready: false,
     host_pairing: false,
     leds: [0; TARGETS],

@@ -169,10 +169,10 @@ First-time setup:
 | --- | --- |
 | `status` | active host, hotkeys, hosts, devices |
 | `device scan [seconds]` / `pair <n>` / `list` / `forget <slot>` | keyboards and mice |
-| `host pair` / `list` / `forget <slot>` | Bluetooth hosts |
+| `host pair` / `list` / `forget <slot>` / `disable <slot>` / `enable <slot>` | Bluetooth hosts; a disabled one stays paired but is turned away, see [Disabled hosts](#disabled-hosts) |
 | `switch [recent\|next\|usb\|ble1…ble4]` | choose where input goes; `recent` is what the button does |
 | `hotkey record <action>` / `list` / `set <n> <action>` / `clear <n>` / `cancel` | hotkeys; actions are `recent`, `next`, `usb`, `ble1`…`ble4` and `awake` (keep-awake on or off) |
-| `awake off\|active\|dynamic\|all` / `every <seconds>` / `with mouse` / `with key [name]` | keep computers awake, see [Keep-awake](#keep-awake) |
+| `awake off\|active\|dynamic\|all [hosts]` / `every <seconds>` / `with mouse` / `with key [name]` | keep computers awake, see [Keep-awake](#keep-awake) |
 | `button list <slot>` / `map <slot> <button> <as>` / `clear <slot> <button>` | remap a Logitech device's buttons (HID++): `button map 1 dpi middle` makes one button act as another; stored and sent again on every connect |
 | `button divert <slot> <button> [output]` | make such a button usable in hotkeys, and choose what hosts see of it; `button map 1 dpi switch` diverts it and adds the hotkey in one go |
 | `radio measure [seconds]` / `slot <microseconds>` / `rhythm [on\|off]` | timing of the links, see [Radio time](#radio-time) |
@@ -214,10 +214,27 @@ divert` makes them usable in hotkeys, and hosts see them as a key of your
 choice, by default the first unused one from F13 on. A button that completes a
 hotkey by itself is not sent as well.
 
+### Disabled hosts
+
+`host disable <slot>` drops a Bluetooth host's connection and turns it away
+when it comes back, without forgetting its pairing. `host enable <slot>` lets it
+in again; nothing has to be done on the computer. A disabled host cannot be
+switched to and the dongle does not look for it.
+
+If such a host connects while the dongle is open for pairing (`host pair`, or
+the button held for two seconds), it is enabled again: whoever opened pairing
+for it wants it to work.
+
+A disabled computer keeps trying to reconnect. While the dongle is looking for
+another host that is away, each attempt gets as far as being recognised and is
+then dropped.
+
 ### Keep-awake
 
-A computer that has received nothing from the dongle for a while (`awake
-every`, about 30 seconds) gets a little input of the dongle's own:
+A computer that has received nothing from the dongle for a while gets a
+little input of the dongle's own. How long that is differs every time: anything
+up to `awake every <seconds>` (1 to 600, 30 unless set), so half of it on
+average.
 
 | | Which computers |
 | --- | --- |
@@ -225,6 +242,9 @@ every`, about 30 seconds) gets a little input of the dongle's own:
 | `awake active` | the host in use |
 | `awake all` | every connected host, whether anyone is there or not |
 | `awake off` | none |
+
+Hosts named after the mode limit it to those: `awake dynamic usb ble1 ble3`
+leaves `ble2` and `ble4` alone. Without names it is for all of them.
 
 `awake with mouse`, the default, moves the pointer a few pixels in random steps
 and back. `awake with key` taps Ctrl, and `awake with key <name>` another key:

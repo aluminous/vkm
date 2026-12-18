@@ -207,7 +207,7 @@ async fn worker<'a>(ctx: &'a Ctx<'a>, server: &Server<'_>, advertising: &Adverti
 /// nothing: no keyboard or mouse is sending input, or the input has
 /// nowhere to go anyway. Smooth input comes before reconnecting hosts.
 fn advertising_needed() -> bool {
-    let (pairing, away) = shared::read_status(|s| (s.host_pairing, s.hosts.iter().any(|h| h.paired && !h.connected)));
+    let (pairing, away) = shared::read_status(|s| (s.host_pairing, s.hosts.iter().any(|h| h.paired && !h.connected && !h.disabled)));
     pairing || (away && (shared::input_quiet() || !shared::target_ready(shared::active_target())))
 }
 
@@ -297,6 +297,18 @@ async fn session(ctx: &Ctx<'_>, server: &Server<'_>, conn: &GattConnection<'_, '
         raw.disconnect();
         while !matches!(conn.next().await, GattConnectionEvent::Disconnected { .. }) {}
         return;
+    }
+    if let Some(slot) = known.filter(|slot| shared::read_status(|s| s.hosts[*slot].disabled)) {
+        if !pairing_open {
+            defmt::info!("rejecting a disabled host");
+            raw.disconnect();
+            while !matches!(conn.next().await, GattConnectionEvent::Disconnected { .. }) {}
+            return;
+        }
+        // Somebody opened pairing and this host came: whoever it was has
+        // forgotten that it was only disabled, and wants it to work.
+        super::enable_host(ctx, slot, true).await;
+        shared::announce(format_args!("host ble{} connected while pairing was open: enabled again", slot + 1));
     }
     // A known host may pair afresh while pairing is open: it is how a host
     // that has forgotten the dongle gets back in.

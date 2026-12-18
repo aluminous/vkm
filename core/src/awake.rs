@@ -30,7 +30,7 @@ impl AwakeMode {
         *Self::ALL.get(i as usize).unwrap_or(&AwakeMode::Off)
     }
 
-    /// Whether a host gets input now. `quiet` is how long ago it last got
+    /// Whether a host gets input now, if it is one of those chosen. `quiet` is how long ago it last got
     /// any, ours included, `input` how long ago somebody last used any host,
     /// and `wait` how long a host is left alone, all in milliseconds.
     pub fn due(self, in_use: bool, quiet: u32, input: u32, wait: u32) -> bool {
@@ -43,6 +43,25 @@ impl AwakeMode {
         };
         chosen && quiet >= wait
     }
+}
+
+/// Hosts as a set: bit 0 is USB, bit n Bluetooth host n.
+pub const ALL_HOSTS: u8 = 0xFF;
+
+/// The hosts named by the rest of a line (`usb`, `ble2` or just `2`); all of
+/// them if there are none.
+pub fn parse_hosts<'a>(names: impl Iterator<Item = &'a str>) -> Option<u8> {
+    let mut hosts = 0;
+    for name in names {
+        hosts |= match name {
+            "usb" => 1,
+            _ => match name.strip_prefix("ble").unwrap_or(name).parse::<u8>() {
+                Ok(n @ 1..=7) => 1 << n,
+                _ => return None,
+            },
+        };
+    }
+    Some(if hosts == 0 { ALL_HOSTS } else { hosts })
 }
 
 /// What a host is kept awake with.
@@ -131,6 +150,16 @@ mod tests {
         assert!(AwakeMode::All.due(false, 60_000, 90_000, 60_000));
         for (i, mode) in AwakeMode::ALL.into_iter().enumerate() {
             assert_eq!(mode as usize, i);
+        }
+    }
+
+    #[test]
+    fn hosts_by_name_or_number() {
+        assert_eq!(parse_hosts("".split_ascii_whitespace()), Some(ALL_HOSTS));
+        assert_eq!(parse_hosts("usb ble1 3".split_ascii_whitespace()), Some(0b1011));
+        assert_eq!(parse_hosts("ble1 ble1".split_ascii_whitespace()), Some(0b10));
+        for bad in ["ble0", "0", "8", "usb1", "all"] {
+            assert_eq!(parse_hosts(bad.split_ascii_whitespace()), None, "{bad}");
         }
     }
 

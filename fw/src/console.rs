@@ -4,6 +4,7 @@
 use core::fmt::Write;
 use core::sync::atomic::Ordering;
 
+use vkm_core::awake::AwakeMode;
 use vkm_core::console::{parse, write_help, Command, SwitchTo};
 use vkm_core::hidpp::{self, Message, Origin};
 use vkm_core::hotkey::{Does, MAX_HOTKEYS};
@@ -69,6 +70,13 @@ pub fn execute(mut out: Console, line: &str) {
                 let _ = write!(out, "slots are 1..{MAX_BLE_HOSTS}\r\n");
             }
         }
+        Command::HostEnable { slot, on } => {
+            if (slot as usize) < MAX_BLE_HOSTS {
+                ble(out, BleCmd::EnableHost { slot, on });
+            } else {
+                let _ = write!(out, "slots are 1..{MAX_BLE_HOSTS}\r\n");
+            }
+        }
         Command::HostPair => {
             let _ = out.write_str("open for pairing for 2 minutes: look for \"VKM Input Device\" in the computer's Bluetooth settings\r\n");
             ble(out, BleCmd::HostPairing);
@@ -107,9 +115,12 @@ pub fn execute(mut out: Console, line: &str) {
             shared::save(&shared::HOTKEYS_CHANGED);
             hotkeys(out);
         }
-        Command::Awake(None) => keep_awake(out),
-        Command::Awake(Some(mode)) => {
+        Command::AwakeShow => keep_awake(out),
+        Command::Awake { mode, hosts } => {
             awake::set_mode(mode);
+            if mode != AwakeMode::Off {
+                awake::set_hosts(hosts);
+            }
             shared::save(&shared::AWAKE_CHANGED);
             keep_awake(out);
         }
@@ -212,9 +223,22 @@ fn hotkeys(out: &mut Console) {
 }
 
 fn keep_awake(out: &mut Console) {
-    let _ = write!(out, "keep awake: {}, after about {} s, with ", awake::mode().name(), awake::seconds());
+    let _ = write!(out, "keep awake: {}", awake::mode().name());
+    if awake_hosts().count() < TARGETS {
+        let _ = out.write_str(" (only");
+        for target in awake_hosts() {
+            let _ = write!(out, " {}", shared::target_name(target));
+        }
+        let _ = out.write_str(")");
+    }
+    let _ = write!(out, ", after at most {} s, with ", awake::seconds());
     let _ = awake::with().write(out);
     let _ = out.write_str("\r\n");
+}
+
+/// The hosts keep-awake is not limited away from.
+fn awake_hosts() -> impl Iterator<Item = u8> {
+    (0..TARGETS as u8).filter(|t| awake::hosts() & (1 << t) != 0)
 }
 
 fn status(out: &mut Console) {
@@ -263,11 +287,12 @@ fn json_status(out: &mut Console) {
         for (i, h) in s.hosts.iter().enumerate() {
             let _ = write!(
                 out,
-                ",{{\"id\":{},\"name\":{},\"paired\":{},\"connected\":{},\"addr\":\"{}\",\"interval_us\":{},\"latency\":{}}}",
+                ",{{\"id\":{},\"name\":{},\"paired\":{},\"connected\":{},\"disabled\":{},\"addr\":\"{}\",\"interval_us\":{},\"latency\":{}}}",
                 i + 1,
                 Json(shared::target_name(i as u8 + 1)),
                 h.paired,
                 h.connected,
+                h.disabled,
                 Addr(&h.addr),
                 h.interval_us,
                 h.latency
@@ -305,12 +330,16 @@ fn json_status(out: &mut Console) {
     }
     let _ = write!(
         out,
-        "],\"hotkey_max\":{},\"recording\":{},\"awake\":{{\"mode\":\"{}\",\"seconds\":{},\"with\":\"",
+        "],\"hotkey_max\":{},\"recording\":{},\"awake\":{{\"mode\":\"{}\",\"seconds\":{},\"hosts\":[",
         MAX_HOTKEYS,
         shared::recording().map_or(0, |n| n + 1),
         awake::mode().name(),
         awake::seconds()
     );
+    for (i, target) in awake_hosts().enumerate() {
+        let _ = write!(out, "{}{}", if i == 0 { "" } else { "," }, target);
+    }
+    let _ = out.write_str("],\"with\":\"");
     let _ = awake::with().write(out);
     let _ = write!(
         out,
@@ -337,7 +366,12 @@ fn hosts(out: &mut Console) {
                 continue;
             }
             shared::write_addr(out, &host.addr);
-            let _ = write!(out, "  {}", if host.connected { "connected" } else { "not connected" });
+            let state = match (host.disabled, host.connected) {
+                (true, _) => "disabled",
+                (false, true) => "connected",
+                (false, false) => "not connected",
+            };
+            let _ = write!(out, "  {state}");
             if host.connected && host.interval_us != 0 {
                 let us = host.interval_us;
                 let _ = write!(out, ", {}.{:02} ms, latency {}", us / 1000, us % 1000 / 10, host.latency);

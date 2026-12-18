@@ -76,12 +76,12 @@ pub struct Awake {
 
 impl PostcardValue<'_> for Awake {}
 
-/// What hosts are kept awake with (`AwakeWith` as a byte). Apart from
-/// [`Awake`], which earlier firmware wrote without it.
+/// A setting of one byte. Each has a key of its own: a field added to a
+/// record that earlier firmware wrote would make that record unreadable.
 #[derive(Clone, Copy, Serialize, Deserialize)]
-pub struct AwakeInput(pub u8);
+pub struct Byte(pub u8);
 
-impl PostcardValue<'_> for AwakeInput {}
+impl PostcardValue<'_> for Byte {}
 
 /// See `ble::radio`.
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -108,7 +108,12 @@ pub enum Key {
     UsbConsole,
     Hotkeys,
     Awake,
+    /// What hosts are kept awake with (`AwakeWith` as a byte).
     AwakeInput,
+    /// The Bluetooth hosts that are disabled, bit n for slot n.
+    HostsOff,
+    /// The hosts that are kept awake (`vkm_core::awake::ALL_HOSTS`).
+    AwakeHosts,
     Radio,
     Device(usize),
     Host(usize),
@@ -126,6 +131,8 @@ impl Key {
             Key::Awake => 0x05,
             Key::Radio => 0x06,
             Key::AwakeInput => 0x07,
+            Key::HostsOff => 0x08,
+            Key::AwakeHosts => 0x09,
             Key::Device(n) => 0x10 + n as u8,
             Key::Host(n) => 0x20 + n as u8,
             Key::Buttons(n) => 0x30 + n as u8,
@@ -238,13 +245,13 @@ impl Store {
         }
     }
 
-    pub async fn awake_input(&mut self) -> Option<AwakeInput> {
-        self.map.fetch_item::<AwakeInput>(&mut self.buf, &Key::AwakeInput.raw()).await.ok().flatten()
+    pub async fn byte(&mut self, key: Key) -> Option<u8> {
+        self.map.fetch_item::<Byte>(&mut self.buf, &key.raw()).await.ok().flatten().map(|b| b.0)
     }
 
-    pub async fn save_awake_input(&mut self, input: &AwakeInput) {
-        if self.map.store_item(&mut self.buf, &Key::AwakeInput.raw(), input).await.is_err() {
-            defmt::error!("store: could not write the keep-awake input");
+    pub async fn save_byte(&mut self, key: Key, value: u8) {
+        if self.map.store_item(&mut self.buf, &key.raw(), &Byte(value)).await.is_err() {
+            defmt::error!("store: could not write setting {}", key.raw());
         }
     }
 

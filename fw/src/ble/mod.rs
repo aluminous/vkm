@@ -26,7 +26,7 @@ use vkm_core::hotkey::{Does, Hotkey, Trigger, MAX_HOTKEYS};
 
 use crate::awake;
 use crate::shared::{self, BleCmd, BLE_CMD, MAX_BLE_HOSTS, MAX_DEVICES};
-use crate::store::{Awake, AwakeInput, ButtonMaps, Hotkeys, Key, PeerRecord, Radio, RecentOrder, Store};
+use crate::store::{Awake, ButtonMaps, Hotkeys, Key, PeerRecord, Radio, RecentOrder, Store};
 
 mod buttons;
 mod central;
@@ -135,8 +135,18 @@ pub async fn run(controller: Ctrl, store: Store, address: Address) -> ! {
             awake::set_mode(AwakeMode::from_index(awake.mode));
             awake::set_seconds(awake.seconds);
         }
-        if let Some(input) = store.awake_input().await {
-            awake::set_with(AwakeWith::from_byte(input.0));
+        if let Some(input) = store.byte(Key::AwakeInput).await {
+            awake::set_with(AwakeWith::from_byte(input));
+        }
+        if let Some(hosts) = store.byte(Key::AwakeHosts).await {
+            awake::set_hosts(hosts);
+        }
+        if let Some(off) = store.byte(Key::HostsOff).await {
+            shared::with_status(|s| {
+                for (slot, host) in s.hosts.iter_mut().enumerate() {
+                    host.disabled = host.paired && off & (1 << slot) != 0;
+                }
+            });
         }
         if let Some(radio) = store.radio().await {
             radio::SLOT_US.store(radio.slot_us.clamp(1250, 7500), Ordering::Relaxed);
@@ -262,7 +272,8 @@ async fn save_changed(ctx: &Ctx<'_>) {
         };
         let mut store = ctx.store.lock().await;
         store.save_awake(&awake).await;
-        store.save_awake_input(&AwakeInput(awake::with().to_byte())).await;
+        store.save_byte(Key::AwakeInput, awake::with().to_byte()).await;
+        store.save_byte(Key::AwakeHosts, awake::hosts()).await;
     }
     if shared::RADIO_CHANGED.swap(false, Ordering::Relaxed) {
         save_radio(ctx).await;
@@ -285,6 +296,29 @@ async fn save_recent(ctx: &Ctx<'_>) -> ! {
     }
 }
 
+/// Turn a paired host away from now on (and drop its connection), or let it
+/// back in. False if nothing changed.
+pub async fn enable_host(ctx: &Ctx<'_>, slot: usize, on: bool) -> bool {
+    let changed = shared::with_status(|s| {
+        let host = &mut s.hosts[slot];
+        host.paired && core::mem::replace(&mut host.disabled, !on) == on
+    });
+    if changed {
+        save_hosts_off(ctx).await;
+        if !on {
+            ctx.host_kick[slot].signal(());
+        }
+    }
+    changed
+}
+
+async fn save_hosts_off(ctx: &Ctx<'_>) {
+    let off = shared::read_status(|s| {
+        s.hosts.iter().enumerate().fold(0u8, |off, (slot, h)| off | ((h.disabled as u8) << slot))
+    });
+    ctx.store.lock().await.save_byte(Key::HostsOff, off).await;
+}
+
 /// Remove a paired Bluetooth host and drop its connection.
 pub async fn forget_host(ctx: &Ctx<'_>, slot: usize) -> bool {
     let record = ctx.peers.borrow_mut().hosts[slot].take();
@@ -293,10 +327,14 @@ pub async fn forget_host(ctx: &Ctx<'_>, slot: usize) -> bool {
     };
     let _ = ctx.stack.remove_bond_information(record.bond.identity);
     ctx.store.lock().await.remove(Key::Host(slot)).await;
-    shared::with_status(|s| {
+    let was_disabled = shared::with_status(|s| {
         s.hosts[slot].paired = false;
         s.hosts[slot].addr = [0; 6];
+        core::mem::replace(&mut s.hosts[slot].disabled, false)
     });
+    if was_disabled {
+        save_hosts_off(ctx).await;
+    }
     ctx.host_kick[slot].signal(());
     true
 }
@@ -343,6 +381,19 @@ async fn control(ctx: &Ctx<'_>) -> ! {
                     ));
                 } else {
                     shared::announce(format_args!("host slot {} is empty", slot + 1));
+                }
+            }
+            BleCmd::EnableHost { slot, on } => {
+                let n = slot + 1;
+                let paired = shared::read_status(|s| s.hosts[slot as usize].paired);
+                match (paired, enable_host(ctx, slot as usize, on).await, on) {
+                    (false, _, _) => shared::announce(format_args!("host slot {n} is empty")),
+                    (_, false, true) => shared::announce(format_args!("host ble{n} is not disabled")),
+                    (_, false, false) => shared::announce(format_args!("host ble{n} is disabled already")),
+                    (_, true, true) => shared::announce(format_args!("host ble{n} may connect again")),
+                    (_, true, false) => shared::announce(format_args!(
+                        "host ble{n} disabled: its pairing is kept, 'host enable {n}' lets it back in"
+                    )),
                 }
             }
             BleCmd::HostPairing => ctx.host_pairing.signal(()),

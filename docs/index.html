@@ -158,11 +158,13 @@
         <span class="what"><span class="name">Keep hosts awake</span></span>
         <select id="awake-mode" aria-label="Which hosts to keep awake"></select>
         <select id="awake-with" aria-label="What to keep them awake with"></select>
-        <input type="number" id="awake-seconds" min="10" max="600" step="1" aria-label="Seconds">
-        <span class="detail">seconds</span>
+        <input type="number" id="awake-seconds" min="1" max="600" step="1" aria-label="Seconds at most">
+        <span class="detail">s at most</span>
       </div>
-      <p class="note">A host that has received nothing for about that long gets a pointer movement of a few
-        pixels and back, or a tap of a key. A computer kept awake may also not lock itself.</p>
+      <div class="row wrap" id="awake-hosts" hidden></div>
+      <p class="note">A host that has received nothing gets a pointer movement of a few pixels and back, or
+        a tap of a key, after a random wait of up to that long. A computer kept awake may also not lock
+        itself.</p>
     </section>
 
     <section id="radio-panel" hidden>
@@ -443,6 +445,32 @@ function renderHotkeys() {
   if (!status.hotkeys.length) list.append(el("p", { className: "note" }, "No hotkeys yet."));
 }
 
+// Which hosts keep-awake applies to. Not there in earlier firmware.
+function renderAwakeHosts() {
+  const box = $("awake-hosts");
+  const chosen = status.awake.hosts;
+  box.hidden = !chosen || status.awake.mode === "off";
+  if (box.hidden || box.contains(document.activeElement)) return;
+  box.replaceChildren(el("span", { className: "detail" }, "Only for"));
+  for (const h of status.hosts) {
+    if (!h.paired) continue;
+    const check = el("input", { type: "checkbox", checked: chosen.includes(h.id), value: h.name });
+    check.onchange = () => { check.blur(); sendAwake(); };
+    box.append(el("label", { className: "check" }, check, h.id === 0 ? " USB" : " Bluetooth " + h.id));
+  }
+}
+
+// The mode with the hosts that are ticked. None ticked would be "off", which
+// has its own entry: put the boxes back as they were.
+function sendAwake() {
+  const mode = $("awake-mode").value;
+  const boxes = [...$("awake-hosts").querySelectorAll("input")];
+  const names = boxes.filter((b) => b.checked).map((b) => b.value);
+  if (mode !== "off" && boxes.length && !names.length) { renderAwakeHosts(); return; }
+  // Every host ticked is "all of them", which also covers hosts paired later.
+  send("awake " + mode + (mode === "off" || names.length === boxes.length ? "" : " " + names.join(" ")));
+}
+
 function renderStatus() {
   $("version").textContent = status.version;
   $("pairing-note").hidden = !status.pairing;
@@ -452,6 +480,7 @@ function renderStatus() {
   if (status.awake) {
     sync($("awake-mode"), status.awake.mode);
     sync($("awake-seconds"), status.awake.seconds);
+    renderAwakeHosts();
     const input = status.awake.with;   // not there before this could be chosen
     $("awake-with").hidden = !input;
     if (input) {
@@ -479,15 +508,21 @@ function renderStatus() {
     const active = h.id === status.active;
     const title = el("div", { className: "name" }, h.id === 0 ? "USB" : "Bluetooth " + h.id);
     if (active) title.append(el("span", { className: "tag" }, "receiving input"));
-    let detail = h.connected ? "connected" : "not connected";
+    let detail = h.disabled ? "disabled" : h.connected ? "connected" : "not connected";
     if (h.id !== 0) detail += " · " + h.addr;
-    const row = el("div", { className: "row" },
+    const row = el("div", { className: h.id === 0 ? "row" : "row wrap" },
       el("span", { className: "dot" + (h.connected ? " on" : "") }),
       el("div", { className: "what" }, title, el("div", { className: "detail" }, detail)));
     if (!active) {
       row.append(el("button", { disabled: !h.connected, onclick: () => send("switch " + h.name) }, "Use"));
     }
     if (h.id !== 0) {
+      // Not offered by earlier firmware.
+      if ("disabled" in h) {
+        row.append(el("button", {
+          onclick: () => send("host " + (h.disabled ? "enable " : "disable ") + h.id),
+        }, h.disabled ? "Enable" : "Disable"));
+      }
       row.append(el("button", {
         className: "danger",
         onclick: () => {
@@ -500,7 +535,8 @@ function renderStatus() {
     hosts.append(row);
   }
   const free = status.hosts.filter((h) => !h.paired).length;
-  hosts.append(el("p", { className: "note" }, free + " of " + (status.hosts.length - 1) + " Bluetooth host slots free."));
+  hosts.append(el("p", { className: "note" }, free + " of " + (status.hosts.length - 1) + " Bluetooth host slots free."
+    + (status.hosts.some((h) => h.disabled) ? " A disabled host stays paired but is turned away until it is enabled." : "")));
 
   const devices = $("devices");
   devices.replaceChildren();
@@ -685,12 +721,12 @@ $("record").onclick = () => {
 };
 $("record-cancel").onclick = () => { send("hotkey cancel"); showRecording(false); };
 for (const [value, label] of AWAKE_MODES) $("awake-mode").append(el("option", { value }, label));
-$("awake-mode").onchange = () => { send("awake " + $("awake-mode").value); $("awake-mode").blur(); };
+$("awake-mode").onchange = () => { $("awake-mode").blur(); sendAwake(); };
 for (const [value, label] of AWAKE_INPUTS) $("awake-with").append(el("option", { value }, label));
 $("awake-with").onchange = () => { send("awake with " + $("awake-with").value); $("awake-with").blur(); };
 $("awake-seconds").onchange = () => {
   const seconds = Math.round(Number($("awake-seconds").value));
-  if (seconds >= 10 && seconds <= 600) send("awake every " + seconds);
+  if (seconds >= 1 && seconds <= 600) send("awake every " + seconds);
   else $("awake-seconds").value = status && status.awake ? status.awake.seconds : 30;
 };
 $("rhythm-toggle").onclick = () => {

@@ -6,7 +6,7 @@ use core::fmt::Write;
 
 use heapless::{String, Vec};
 
-use crate::awake::{AwakeMode, AwakeWith};
+use crate::awake::{parse_hosts, AwakeMode, AwakeWith};
 use crate::hotkey::{divert, Does, MAX_HOTKEYS};
 
 pub const PROMPT: &str = "vkm> ";
@@ -54,6 +54,8 @@ pub static COMMANDS: &[Node] = &[
             leaf("pair", "", "let a new computer pair over Bluetooth for 2 minutes"),
             leaf("list", "", "show hosts"),
             leaf("forget", "<slot>", "remove a paired Bluetooth host"),
+            leaf("disable", "<slot>", "turn a Bluetooth host away without forgetting its pairing"),
+            leaf("enable", "<slot>", "let it connect again"),
         ],
     ),
     group(
@@ -85,10 +87,10 @@ pub static COMMANDS: &[Node] = &[
         "keep computers awake with a little input",
         &[
             leaf("off", "", ""),
-            leaf("active", "", "only the host in use"),
-            leaf("dynamic", "", "the other connected hosts, while the one in use gets input"),
-            leaf("all", "", "every connected host"),
-            leaf("every", "<seconds>", "how long without input before they get some (10-600)"),
+            leaf("active", "[hosts]", "only the host in use"),
+            leaf("dynamic", "[hosts]", "the other connected hosts, while the one in use gets input"),
+            leaf("all", "[hosts]", "every connected host; [hosts] limits any of these to some, e.g. 'usb ble1 ble3'"),
+            leaf("every", "<seconds>", "the longest a host goes without input before it gets some (1-600)"),
             leaf("with", "mouse | key [name]", "what they get: a small pointer movement, or a tap of ctrl, shift, alt, gui, f13-f24 or 0x.."),
         ],
     ),
@@ -173,14 +175,17 @@ pub enum Command {
     HostPair,
     HostList,
     HostForget { slot: u8 },
+    HostEnable { slot: u8, on: bool },
     Switch(SwitchTo),
     HotkeyRecord(Does),
     HotkeyList,
     HotkeySet { n: u8, does: Does },
     HotkeyClear { n: u8 },
     HotkeyCancel,
-    /// `None` shows the setting.
-    Awake(Option<AwakeMode>),
+    /// Shows the setting.
+    AwakeShow,
+    /// `hosts` as in [`crate::awake::ALL_HOSTS`]; `off` leaves them alone.
+    Awake { mode: AwakeMode, hosts: u8 },
     AwakeEvery { seconds: u16 },
     AwakeWith(AwakeWith),
     HidppPing { slot: u8 },
@@ -292,7 +297,9 @@ pub fn parse(line: &str) -> Result<Option<Command>, &'static str> {
         ("host", Some("pair")) => Command::HostPair,
         ("host", Some("list")) => Command::HostList,
         ("host", Some("forget")) => Command::HostForget { slot: slot(t.next())? },
-        ("host", _) => return Err("host pair | list | forget <slot>"),
+        ("host", Some("disable")) => Command::HostEnable { slot: slot(t.next())?, on: false },
+        ("host", Some("enable")) => Command::HostEnable { slot: slot(t.next())?, on: true },
+        ("host", _) => return Err("host pair | list | forget <slot> | disable <slot> | enable <slot>"),
         ("switch", to) => Command::Switch(switch_to(to.unwrap_or("next")).ok_or("switch recent | next | usb | ble<n>")?),
         // Without an action it is what the dongle's button does.
         ("hotkey", Some("record")) => Command::HotkeyRecord(match t.next() {
@@ -304,11 +311,11 @@ pub fn parse(line: &str) -> Result<Option<Command>, &'static str> {
         ("hotkey", Some("clear")) => Command::HotkeyClear { n: hotkey_number(t.next())? },
         ("hotkey", Some("cancel")) => Command::HotkeyCancel,
         ("hotkey", _) => return Err("hotkey record <action> | list | set <n> <action> | clear <n> | cancel"),
-        ("awake", None) => Command::Awake(None),
+        ("awake", None) => Command::AwakeShow,
         ("awake", Some("every")) => {
-            const WHAT: &str = "expected a number of seconds, 10 to 600";
+            const WHAT: &str = "expected a number of seconds, 1 to 600";
             match t.next().ok_or(WHAT)?.parse::<u16>() {
-                Ok(seconds @ 10..=600) => Command::AwakeEvery { seconds },
+                Ok(seconds @ 1..=600) => Command::AwakeEvery { seconds },
                 _ => return Err(WHAT),
             }
         }
@@ -320,12 +327,13 @@ pub fn parse(line: &str) -> Result<Option<Command>, &'static str> {
             }
             _ => return Err("awake with mouse | key [name]"),
         }),
-        ("awake", Some(mode)) => Command::Awake(Some(
-            AwakeMode::ALL
+        ("awake", Some(mode)) => Command::Awake {
+            mode: AwakeMode::ALL
                 .into_iter()
                 .find(|m| m.name() == mode)
-                .ok_or("awake off | active | dynamic | all | every <seconds> | with mouse | with key [name]")?,
-        )),
+                .ok_or("awake off | active | dynamic | all [hosts] | every <seconds> | with mouse | with key [name]")?,
+            hosts: parse_hosts(t.by_ref()).ok_or("expected hosts: usb, ble1, ble2, ... or none for all of them")?,
+        },
         ("hidpp", Some("ping")) => Command::HidppPing { slot: slot(t.next())? },
         ("hidpp", Some("send")) => {
             let slot = slot(t.next())?;
@@ -677,7 +685,7 @@ mod tests {
     #[test]
     fn subcommands_and_argument_hints() {
         let c = complete("host ");
-        assert_eq!(c.candidates.as_slice(), ["pair", "list", "forget"]);
+        assert_eq!(c.candidates.as_slice(), ["pair", "list", "forget", "disable", "enable"]);
         assert_eq!(complete("device pair ").hint, "<n>");
         assert_eq!(complete("device pair 3 "), Completion::default());
         assert_eq!(complete("nonsense "), Completion::default());
@@ -761,13 +769,19 @@ mod tests {
         assert_eq!(parse("hotkey set 8 ble3"), Ok(Some(Command::HotkeySet { n: 7, does: Does::Switch(SwitchTo::Ble(2)) })));
         assert!(parse("hotkey set 9 ble3").is_err() && parse("hotkey set 0 usb").is_err());
         assert!(parse("hotkey record sideways").is_err() && parse("hotkey clear").is_err());
-        assert_eq!(parse("awake dynamic"), Ok(Some(Command::Awake(Some(AwakeMode::Dynamic)))));
+        assert_eq!(parse("awake"), Ok(Some(Command::AwakeShow)));
+        assert_eq!(parse("awake dynamic"), Ok(Some(Command::Awake { mode: AwakeMode::Dynamic, hosts: 0xFF })));
+        assert_eq!(parse("awake all usb 1 ble3"), Ok(Some(Command::Awake { mode: AwakeMode::All, hosts: 0b1011 })));
+        assert!(parse("awake all ble9").is_err());
+        assert_eq!(parse("host disable 2"), Ok(Some(Command::HostEnable { slot: 1, on: false })));
+        assert_eq!(parse("host enable 1"), Ok(Some(Command::HostEnable { slot: 0, on: true })));
+        assert!(parse("host disable").is_err());
         assert_eq!(parse("awake with mouse"), Ok(Some(Command::AwakeWith(AwakeWith::Mouse))));
         assert_eq!(parse("awake with key"), Ok(Some(Command::AwakeWith(AwakeWith::CTRL))));
         assert_eq!(parse("awake with key f15"), Ok(Some(Command::AwakeWith(AwakeWith::Key(0x6A)))));
         assert!(parse("awake with").is_err() && parse("awake with key f1").is_err());
         assert_eq!(parse("awake every 600"), Ok(Some(Command::AwakeEvery { seconds: 600 })));
-        assert!(parse("awake every 5").is_err() && parse("awake maybe").is_err());
+        assert!(parse("awake every 0").is_err() && parse("awake every 601").is_err() && parse("awake maybe").is_err());
         assert_eq!(parse("radio slot 2500"), Ok(Some(Command::RadioSlot { us: 2500 })));
         assert!(parse("radio slot 100").is_err() && parse("radio rhythm maybe").is_err());
         assert_eq!(control_name(0x0053), Some("back"));
