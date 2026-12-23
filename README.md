@@ -30,8 +30,12 @@ host, and the least-recently-used replacement of a Bluetooth host. The
 hardware-independent logic (`core/`) is unit tested. See
 [Bring-up notes](#bring-up-notes).
 
-vkm supports Bluetooth **LE only**. The nRF52840 has no Bluetooth Classic
-radio, so keyboards and mice that only support Classic cannot be used.
+On the nRF52840 Dongle and the ESP32-S3, vkm supports Bluetooth **LE only**:
+those chips have no Bluetooth Classic radio, so keyboards and mice that only
+support Classic cannot be used with them. The ESP32-S31 has one, and its
+firmware also takes Classic keyboards and mice, see
+[Bluetooth Classic](#bluetooth-classic). Computers are always reached over USB
+or Bluetooth LE.
 
 ## Layout
 
@@ -45,11 +49,14 @@ radio, so keyboards and mice that only support Classic cannot be used.
 | `fw/src/ble/peripheral.rs` | Appearing as a keyboard/mouse to Bluetooth hosts; the configuration service |
 | `fw/src/shared.rs` | Queues and state shared between tasks; the switch itself |
 | `fw-esp/` | The firmware for the ESP32-S3 and ESP32-S31: its own `main.rs`, `platform.rs` and `board.rs`, and every other module of `fw/src` |
+| `classic/` | `no_std` Bluetooth Classic HID host without I/O, tested on the host and against a virtual controller: search, pairing, the HID channels, reading the report descriptor, and sharing the controller with the LE host |
+| `fw-esp/src/classic/` | What puts that host on the ESP32-S31: the task, and the splitter that gives each host its part of the controller's HCI. Other chips get `fw/src/classic.rs`, which does nothing |
 
 ## Build and test
 
 ```bash
 cd core && cargo test
+cd classic && cargo test
 ```
 
 ```bash
@@ -309,7 +316,8 @@ serial or HID could carry it later without changing it. The stream contains:
   - `status`: the answer to the `json` command. It holds the version, active
     host, whether pairing is open, every host and device slot, hotkeys,
     keep-awake and radio settings.
-  - `found` (one per device) and `scan_end`: results of `device scan`.
+  - `found` (one per device) and `scan_end`: results of `device scan`. A
+    Bluetooth Classic device has `"classic":true`, as it has in `status`.
   - `button` (one per control) and `buttons_end`: results of `button list`.
   - `recorded` or `record_failed`: how `hotkey record` ended.
 
@@ -403,8 +411,8 @@ still untested:
 ## ESP32-S3 and ESP32-S31
 
 **This port builds for both chips but has never run on one.** Expect to debug
-it on the first board. Nothing in it has been tried: USB, Bluetooth, storage,
-button, LED and watchdog.
+it on the first board. Nothing in it has been tried on a chip: USB, Bluetooth
+LE, Bluetooth Classic, storage, button, LED and watchdog.
 
 `fw-esp/` is a second firmware crate. Only three of its files are its own:
 `main.rs` (start-up), `platform.rs` (controller, flash, USB driver, button, LED,
@@ -433,7 +441,8 @@ then load the `export-esp.sh` it writes). For both chips, install
 ```bash
 cd fw-esp
 cargo +esp build-s3     # ESP32-S3
-cargo build-s31         # ESP32-S31
+cargo build-s31         # ESP32-S31, with Bluetooth Classic
+cargo build-s31-le      # ESP32-S31, Bluetooth LE only
 ```
 
 `cargo +esp run-s3` and `cargo run-s31` build, flash with `espflash` and show
@@ -474,7 +483,54 @@ table. Flashing keeps them and `espflash erase-flash` removes them.
 - **Saving a setting stops everything for a moment.** The chip cannot run code
   from flash while it erases a flash page, which takes some tens of
   milliseconds. The radio may miss a few turns.
-- The ESP32-S31 also has a Bluetooth Classic radio. vkm does not use it.
+
+### Bluetooth Classic
+
+The ESP32-S31 firmware (`cargo build-s31`) also takes keyboards and mice that
+speak Bluetooth Classic (BR/EDR) and not Bluetooth LE. Nothing changes in how
+they are used: `device scan` lists them after the Bluetooth LE devices, marked
+"(Bluetooth Classic)", `device pair <n>` pairs one into a device slot, and from
+there on it is a device like any other. `device list` shows it as `classic`.
+
+**Like the rest of the port this has never run on a chip.** The Classic host
+itself has run on a PC: its tests pair it with a simulated keyboard and mouse
+over a virtual controller, see [`classic/README.md`](classic/README.md). The
+ESP32-S31's controller, its radio, and the two hosts sharing it have not been
+tried at all.
+
+- **Pairing.** A keyboard has you type a six-digit passkey that the console
+  shows, as on Bluetooth LE. A mouse just pairs. A device from before 2009 asks
+  for a PIN instead: the dongle answers 0000, which a keyboard has to be told
+  too (type 0000, Enter).
+- **Reconnecting is the device's move.** After a restart, or when it wakes up,
+  a Classic device connects to the dongle when a key is pressed or the mouse is
+  moved, as it would to a computer. The dongle listens for the devices it is
+  paired with, turns everyone else away, and counts no input before the link is
+  authenticated with the stored key and encrypted. It does not go looking for
+  an absent Classic device, so one that waits to be called will not come back
+  by itself.
+- **Two Classic devices at most**, out of the three device slots. The third
+  slot is for a Bluetooth LE device.
+- **No HID++ over Classic.** Button remapping and diverted buttons of Logitech
+  devices work over Bluetooth LE only.
+- **A Classic device that vanishes is noticed late.** A link that is cut off
+  (battery out, out of range) is given up after the 20 seconds that Bluetooth
+  Classic allows by default, not after 4. A key held at that moment stays held
+  on the host for that long.
+- **One controller, two hosts.** The LE host (TrouBLE) and the Classic host
+  (`classic/`, on the L2CAP of [bt-classic](https://github.com/zompinc/bt-classic))
+  share the controller's single HCI. `fw-esp/src/classic/mux.rs` gives each
+  what is its own and lets one command through at a time. It assumes that the
+  controller keeps separate data buffers for LE and for Classic. If this one
+  turns out to share them, the two hosts have to share the count as well,
+  which they do not do yet.
+- **Logging can cost a Classic link.** Espressif notes that these links do not
+  survive interrupts being off for some milliseconds, which a line of debug
+  log on the UART can amount to. The firmware logs little while running. Should
+  Classic links drop on a board, try `DEFMT_LOG=warn`.
+- The controller has no modem sleep in dual mode, and the firmware sets aside
+  64 KiB more heap for it and the Classic host. `cargo build-s31-le` builds the
+  firmware without any of this.
 
 ## License
 

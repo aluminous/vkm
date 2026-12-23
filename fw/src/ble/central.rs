@@ -17,6 +17,7 @@ use vkm_core::report::{HIDPP_LONG_LEN, RID_HIDPP_LONG};
 
 use super::radio::{self, Wish};
 use super::{Ctrl, Ctx, Pool};
+use crate::classic;
 use crate::shared::{self, BleCmd, ButtonOp, Console, BLE_CMD, DEVICE_LEDS, HIDPP_TO_DEVICE, MAX_DEVICES};
 use crate::store::{Key, PeerRecord};
 
@@ -264,8 +265,11 @@ async fn scan(central: &mut Central<'_, Ctrl, Pool>, seconds: u8) {
     }
     match started {
         Ok(session) => {
+            // Bluetooth Classic devices are searched for at the same time.
+            classic::scan(seconds);
             Timer::after_secs(seconds as u64).await;
             drop(session);
+            classic::scan_done().await;
         }
         Err(e) => {
             shared::announce(format_args!("scan failed: {:?}", e));
@@ -274,7 +278,8 @@ async fn scan(central: &mut Central<'_, Ctrl, Pool>, seconds: u8) {
     }
     let mut out = Console::All;
     let found = SCAN.lock(|s| s.borrow().clone());
-    if found.is_empty() {
+    let classic: Vec<classic::Found, 8> = (0..8).map_while(classic::found).collect();
+    if found.is_empty() && classic.is_empty() {
         let _ = out.write_str("\r\nno keyboards or mice found - is the device in pairing mode?\r\n");
         shared::event(format_args!("{{\"type\":\"scan_end\",\"count\":0}}"));
         shared::prompt();
@@ -293,16 +298,34 @@ async fn scan(central: &mut Central<'_, Ctrl, Pool>, seconds: u8) {
         shared::write_addr(&mut out, &e.addr.addr.into_inner());
         let _ = write!(out, "  {:>4} dBm  {}\r\n", e.rssi, e.name.as_str());
     }
+    // Numbered on from the Bluetooth LE ones.
+    for (i, e) in classic.iter().enumerate() {
+        let n = found.len() + i + 1;
+        shared::event(format_args!(
+            "{{\"type\":\"found\",\"n\":{},\"addr\":\"{}\",\"rssi\":{},\"name\":{},\"classic\":true}}",
+            n,
+            shared::Addr(&e.addr),
+            e.rssi,
+            shared::Json(&e.name)
+        ));
+        let _ = write!(out, "  {}  ", n);
+        shared::write_addr(&mut out, &e.addr);
+        let _ = write!(out, "  {:>4} dBm  {}  (Bluetooth Classic)\r\n", e.rssi, e.name.as_str());
+    }
     let _ = out.write_str("pair with 'device pair <n>'\r\n");
-    shared::event(format_args!("{{\"type\":\"scan_end\",\"count\":{}}}", found.len()));
+    shared::event(format_args!("{{\"type\":\"scan_end\",\"count\":{}}}", found.len() + classic.len()));
     shared::prompt();
 }
 
 async fn pair<'a>(ctx: &'a Ctx<'a>, central: &mut Central<'a, Ctrl, Pool>, queues: &[ConnQueue<'a>; MAX_DEVICES], entry: u8) {
-    let Some(found) = SCAN.lock(|s| s.borrow().get((entry as usize).wrapping_sub(1)).cloned()) else {
+    let index = (entry as usize).wrapping_sub(1);
+    let (found, others) = SCAN.lock(|s| (s.borrow().get(index).cloned(), s.borrow().len()));
+    // The Bluetooth Classic devices come after the Bluetooth LE ones.
+    let classic = index.checked_sub(others).filter(|_| found.is_none()).and_then(|i| Some((i, classic::found(i)?)));
+    if found.is_none() && classic.is_none() {
         shared::announce(format_args!("no such entry - run 'device scan' first"));
         return;
-    };
+    }
     let free = {
         let peers = ctx.peers.borrow();
         (0..MAX_DEVICES).find(|slot| peers.devices[*slot].is_none() && !ctx.device_busy[*slot].get())
@@ -311,6 +334,17 @@ async fn pair<'a>(ctx: &'a Ctx<'a>, central: &mut Central<'a, Ctrl, Pool>, queue
         shared::announce(format_args!("all {} device slots are in use - 'device forget <slot>' first", MAX_DEVICES));
         return;
     };
+    if let Some((index, device)) = classic {
+        // The Classic host takes it from here, and says how it went.
+        shared::announce(format_args!("connecting to {} ...", device.name.as_str()));
+        ctx.device_busy[slot].set(true);
+        if !classic::pair(index, slot) {
+            ctx.device_busy[slot].set(false);
+            shared::announce(format_args!("could not start pairing - try again"));
+        }
+        return;
+    }
+    let Some(found) = found else { return };
     shared::announce(format_args!("connecting to {} ...", found.name.as_str()));
     let targets = [found.addr];
     let config = ConnectConfig {

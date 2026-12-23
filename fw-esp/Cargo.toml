@@ -27,11 +27,15 @@ esp32s31 = [
 ]
 # ESP32-S3-DevKitC-1 v1.1, whose colour LED is on GPIO38 instead of GPIO48.
 devkitc-v1-1 = []
+# Bluetooth Classic keyboards and mice as well as Bluetooth LE ones. Only
+# the ESP32-S31 has the radio for it.
+classic = ["esp-radio/bredr", "dep:vkm-classic", "dep:embedded-io", "dep:embedded-io-async"]
 # Diagnostic: start USB, button and LED but not Bluetooth.
 usb-only = []
 
 [dependencies]
 vkm-core = { path = "../core" }
+vkm-classic = { path = "../classic", optional = true }
 
 esp-hal = { version = "1.3.0", features = ["defmt", "unstable", "embassy-time-05"] }
 esp-rtos = { version = "0.5.0", features = ["embassy", "esp-radio", "esp-alloc", "defmt"] }
@@ -47,6 +51,9 @@ embassy-sync = { version = "0.8", features = ["defmt"] }
 embassy-usb = { version = "0.7", default-features = false, features = ["device", "defmt", "max-interface-count-6", "max-handler-count-8"] }
 
 bt-hci = { version = "0.11", default-features = false, features = ["defmt"] }
+# For putting the Bluetooth Classic host on the same HCI transport.
+embedded-io = { version = "0.7", optional = true }
+embedded-io-async = { version = "0.7", optional = true }
 # The same revisions as the nRF firmware in ../fw: the modules shared with
 # it are written against them.
 trouble-host = { git = "https://github.com/embassy-rs/trouble.git", rev = "7bc1aea52117a454bf70919fd6281227357fc1f5", default-features = false, features = [

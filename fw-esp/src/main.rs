@@ -5,8 +5,11 @@
 //! mouse on its USB port and, at the same time, as a Bluetooth keyboard and
 //! mouse to other computers.
 //!
-//! Only this file, `platform.rs` and `board.rs` are written for these
-//! chips. Everything else is the nRF firmware's own source.
+//! Only this file, `platform.rs`, `board.rs` and `classic/` are written for
+//! these chips. Everything else is the nRF firmware's own source.
+//!
+//! On the ESP32-S31, keyboards and mice can also connect over Bluetooth
+//! Classic (`classic/`, with the `classic` feature).
 
 #![no_std]
 #![no_main]
@@ -33,6 +36,11 @@ mod awake;
 #[path = "../../fw/src/ble/mod.rs"]
 mod ble;
 mod board;
+#[cfg(feature = "classic")]
+mod classic;
+#[cfg(not(feature = "classic"))]
+#[path = "../../fw/src/classic.rs"]
+mod classic;
 #[path = "../../fw/src/console.rs"]
 mod console;
 #[path = "../../fw/src/crash.rs"]
@@ -51,12 +59,19 @@ mod usb;
 
 #[cfg(not(any(feature = "esp32s3", feature = "esp32s31")))]
 compile_error!("choose a chip: --features esp32s3 or --features esp32s31");
+#[cfg(all(feature = "classic", not(feature = "esp32s31")))]
+compile_error!("only the ESP32-S31 has a Bluetooth Classic radio: leave out the `classic` feature");
+
+#[cfg(feature = "classic")]
+extern crate alloc;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
 /// Memory for the radio controller and its tasks, which allocate, on top
-/// of what the bootloader left behind.
-const HEAP_BYTES: usize = 64 * 1024;
+/// of what the bootloader left behind. A controller that also does
+/// Bluetooth Classic takes its connection memory, its buffers and a larger
+/// task stack from here, and the Classic host its own state.
+const HEAP_BYTES: usize = if cfg!(feature = "classic") { 128 * 1024 } else { 64 * 1024 };
 
 #[esp_hal::main]
 async fn main(spawner: Spawner) {
@@ -157,6 +172,9 @@ async fn main(spawner: Spawner) {
     // Bluetooth controller. Starting the radio also starts the chip's
     // source of true random numbers.
     let config = esp_radio::ble::Config::default().with_max_connections(platform::CONTROLLER_LINKS);
+    // Any Bluetooth Classic connections make the controller dual-mode.
+    #[cfg(feature = "classic")]
+    let config = config.with_bredr_max_connections(classic::LINKS);
     let connector = match BleConnector::new(p.BT, config) {
         Ok(connector) => connector,
         Err(e) => defmt::panic!("controller: {}", e),
@@ -167,6 +185,13 @@ async fn main(spawner: Spawner) {
     spawner.spawn(defmt::unwrap!(awake::task()));
     crash::set_stage(5);
 
+    // With Bluetooth Classic, two hosts share the controller.
+    #[cfg(feature = "classic")]
+    let connector = {
+        let (le, classic) = classic::mux::split(connector);
+        spawner.spawn(defmt::unwrap!(classic::task(classic)));
+        le
+    };
     let controller = platform::Controller::new(connector);
     ble::run(controller, store, Address::random(addr)).await
 }

@@ -298,7 +298,7 @@ fn json_status(out: &mut Console) {
         for (i, d) in s.devices.iter().enumerate() {
             let _ = write!(
                 out,
-                "{}{{\"slot\":{},\"paired\":{},\"connected\":{},\"name\":{},\"addr\":\"{}\",\"keyboard\":{},\"mouse\":{},\"hidpp\":{}}}",
+                "{}{{\"slot\":{},\"paired\":{},\"connected\":{},\"name\":{},\"addr\":\"{}\",\"keyboard\":{},\"mouse\":{},\"hidpp\":{},\"classic\":{}}}",
                 if i == 0 { "" } else { "," },
                 i + 1,
                 d.paired,
@@ -307,7 +307,8 @@ fn json_status(out: &mut Console) {
                 Addr(&d.addr),
                 d.keyboard,
                 d.mouse,
-                d.hidpp
+                d.hidpp,
+                d.classic
             );
         }
     });
@@ -406,7 +407,7 @@ fn devices(out: &mut Console) {
             let _ = write!(out, "  {:<24} ", d.name.as_str());
             if d.connected {
                 let _ = out.write_str("connected");
-                for (flag, name) in [(d.keyboard, "keyboard"), (d.mouse, "mouse"), (d.hidpp, "hid++")] {
+                for (flag, name) in [(d.keyboard, "keyboard"), (d.mouse, "mouse"), (d.hidpp, "hid++"), (d.classic, "classic")] {
                     if flag {
                         let _ = write!(out, " {name}");
                     }
@@ -418,6 +419,9 @@ fn devices(out: &mut Console) {
             if d.connected {
                 let _ = write!(out, "      link: ");
                 match d.interval_us {
+                    _ if d.classic => {
+                        let _ = out.write_str("Bluetooth Classic");
+                    }
                     0 => {
                         let _ = out.write_str("7.5-11.25 ms");
                     }

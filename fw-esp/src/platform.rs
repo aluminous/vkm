@@ -17,8 +17,13 @@ use esp_hal::Async;
 
 
 /// The Bluetooth controller: Espressif's own, behind its HCI.
-pub type Controller =
-    bt_hci::controller::ExternalController<esp_radio::ble::controller::BleConnector<'static>, HCI_SLOTS>;
+pub type Controller = bt_hci::controller::ExternalController<Transport, HCI_SLOTS>;
+/// What the Bluetooth LE host talks to: the controller itself, or, where
+/// there is a Bluetooth Classic host too, its share of it.
+#[cfg(not(feature = "classic"))]
+pub type Transport = esp_radio::ble::controller::BleConnector<'static>;
+#[cfg(feature = "classic")]
+pub type Transport = crate::classic::mux::LePort<esp_radio::ble::controller::BleConnector<'static>>;
 pub type ControllerError = esp_radio::ble::controller::BleConnectorError;
 /// Commands to the controller that may be waiting for their answer at once.
 pub const HCI_SLOTS: usize = 20;

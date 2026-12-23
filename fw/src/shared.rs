@@ -210,6 +210,13 @@ pub enum BleCmd {
     UsbConsole(bool),
     /// Button remapping of the Logitech device in `slot`.
     Button { slot: u8, op: ButtonOp },
+    /// The pairing of the Bluetooth Classic device in `slot` is new or has
+    /// changed: store it. (Only the ESP32-S31 firmware sends these two.)
+    #[allow(dead_code)]
+    ClassicSaved { slot: u8 },
+    /// Pairing a Bluetooth Classic device for `slot` did not work out.
+    #[allow(dead_code)]
+    ClassicFreed { slot: u8 },
 }
 
 #[derive(Clone, Copy, Debug, defmt::Format)]
@@ -230,8 +237,11 @@ pub struct DeviceStatus {
     pub keyboard: bool,
     pub mouse: bool,
     pub hidpp: bool,
+    /// A Bluetooth Classic device, not a Bluetooth LE one.
+    pub classic: bool,
     /// Connection interval in microseconds and peripheral latency, once the
     /// link has reported them (0 = still the 7.5-11.25 ms we asked for).
+    /// Bluetooth Classic links have neither.
     pub interval_us: u32,
     pub latency: u16,
     /// The controller's number for the link.
@@ -285,6 +295,7 @@ pub static STATUS: Mutex<M, RefCell<Status>> = Mutex::new(RefCell::new(Status {
             keyboard: false,
             mouse: false,
             hidpp: false,
+            classic: false,
             interval_us: 0,
             latency: 0,
             handle: 0,

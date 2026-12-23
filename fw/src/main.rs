@@ -26,6 +26,7 @@ use {defmt_rtt as _, embassy_crypto_rustcrypto as _};
 
 mod awake;
 mod ble;
+mod classic;
 mod console;
 mod crash;
 mod csprng;

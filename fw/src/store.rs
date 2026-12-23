@@ -28,6 +28,18 @@ pub struct PeerRecord {
 
 impl PostcardValue<'_> for PeerRecord {}
 
+/// A paired Bluetooth Classic keyboard or mouse (ESP32-S31 only).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ClassicRecord {
+    pub addr: [u8; 6],
+    /// The link key, and what kind the controller said it is.
+    pub key: [u8; 16],
+    pub kind: u8,
+    pub name: String<24>,
+}
+
+impl PostcardValue<'_> for ClassicRecord {}
+
 /// What a dongle that has never been told otherwise does about the USB
 /// serial console.
 pub const USB_CONSOLE_DEFAULT: bool = false;
@@ -120,6 +132,8 @@ pub enum Key {
     Host(usize),
     /// Button remaps of the device in this slot.
     Buttons(usize),
+    /// The device in this slot, if it is a Bluetooth Classic one.
+    Classic(usize),
 }
 
 impl Key {
@@ -137,6 +151,7 @@ impl Key {
             Key::Device(n) => 0x10 + n as u8,
             Key::Host(n) => 0x20 + n as u8,
             Key::Buttons(n) => 0x30 + n as u8,
+            Key::Classic(n) => 0x40 + n as u8,
         }
     }
 }
@@ -166,6 +181,16 @@ impl Store {
     }
 
     pub async fn save_peer(&mut self, key: Key, record: &PeerRecord) {
+        if self.map.store_item(&mut self.buf, &key.raw(), record).await.is_err() {
+            defmt::error!("store: could not write record {=u8:x}", key.raw());
+        }
+    }
+
+    pub async fn classic(&mut self, key: Key) -> Option<ClassicRecord> {
+        self.map.fetch_item::<ClassicRecord>(&mut self.buf, &key.raw()).await.ok().flatten()
+    }
+
+    pub async fn save_classic(&mut self, key: Key, record: &ClassicRecord) {
         if self.map.store_item(&mut self.buf, &key.raw(), record).await.is_err() {
             defmt::error!("store: could not write record {=u8:x}", key.raw());
         }

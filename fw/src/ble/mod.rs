@@ -25,6 +25,7 @@ use vkm_core::console::CONTROL_SWITCH;
 use vkm_core::hotkey::{Does, Hotkey, Trigger, MAX_HOTKEYS};
 
 use crate::awake;
+use crate::classic;
 use crate::platform;
 use crate::shared::{self, BleCmd, BLE_CMD, MAX_BLE_HOSTS, MAX_DEVICES};
 use crate::store::{Awake, ButtonMaps, Hotkeys, Key, PeerRecord, Radio, RecentOrder, Store};
@@ -117,6 +118,17 @@ pub async fn run(controller: Ctrl, store: Store, address: Address) -> ! {
                     d.addr = record.addr.addr.into_inner();
                 });
                 ctx.peers.borrow_mut().devices[slot] = Some(record);
+            } else if let (true, Some(record)) = (classic::AVAILABLE, store.classic(Key::Classic(slot)).await) {
+                // The slot is the Classic host's: the central leaves it alone.
+                classic::restore(slot, &record);
+                ctx.device_busy[slot].set(true);
+                shared::with_status(|s| {
+                    let d = &mut s.devices[slot];
+                    d.paired = true;
+                    d.classic = true;
+                    d.name = record.name.clone();
+                    d.addr = record.addr;
+                });
             }
         }
         for slot in 0..MAX_BLE_HOSTS {
@@ -356,10 +368,20 @@ async fn control(ctx: &Ctx<'_>) -> ! {
             BleCmd::ForgetDevice { slot } => {
                 let slot = slot as usize;
                 let record = ctx.peers.borrow_mut().devices[slot].take();
-                match record {
-                    Some(record) => {
-                        let _ = ctx.stack.remove_bond_information(record.bond.identity);
-                        ctx.store.lock().await.remove(Key::Device(slot)).await;
+                let classic = record.is_none() && classic::forget(slot);
+                match (record, classic) {
+                    (None, false) => shared::announce(format_args!("device slot {} is empty", slot + 1)),
+                    (record, _) => {
+                        match record {
+                            Some(record) => {
+                                let _ = ctx.stack.remove_bond_information(record.bond.identity);
+                                ctx.store.lock().await.remove(Key::Device(slot)).await;
+                            }
+                            None => {
+                                ctx.store.lock().await.remove(Key::Classic(slot)).await;
+                                ctx.device_busy[slot].set(false);
+                            }
+                        }
                         ctx.store.lock().await.remove(Key::Buttons(slot)).await;
                         ctx.buttons.borrow_mut()[slot] = ButtonMaps::default();
                         shared::with_status(|s| s.devices[slot] = Default::default());
@@ -370,7 +392,6 @@ async fn control(ctx: &Ctx<'_>) -> ! {
                         ctx.central_cmd.send(central::Cmd::Refresh).await;
                         shared::announce(format_args!("device {} forgotten", slot + 1));
                     }
-                    None => shared::announce(format_args!("device slot {} is empty", slot + 1)),
                 }
             }
             BleCmd::ForgetHost { slot } => {
@@ -399,6 +420,12 @@ async fn control(ctx: &Ctx<'_>) -> ! {
             }
             BleCmd::HostPairing => ctx.host_pairing.signal(()),
             BleCmd::Button { slot, op } => buttons::run(ctx, slot as usize, op).await,
+            BleCmd::ClassicSaved { slot } => {
+                if let Some(record) = classic::record(slot as usize) {
+                    ctx.store.lock().await.save_classic(Key::Classic(slot as usize), &record).await;
+                }
+            }
+            BleCmd::ClassicFreed { slot } => ctx.device_busy[slot as usize].set(false),
             BleCmd::UsbConsole(on) => {
                 ctx.store.lock().await.save_usb_console(on).await;
                 // Time for the answer to reach whoever asked.

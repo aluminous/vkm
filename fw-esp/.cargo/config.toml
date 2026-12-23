@@ -1,11 +1,14 @@
 # The chip is chosen on the command line, as both a feature and a target.
 # These aliases do that: `cargo +esp build-s3`, `cargo build-s31`, and
-# `run-...` to flash and watch the debug log.
+# `run-...` to flash and watch the debug log. The ESP32-S31 is built with
+# Bluetooth Classic; `build-s31-le` and `run-s31-le` leave it out.
 [alias]
 build-s3 = "build --release --features esp32s3 --target xtensa-esp32s3-none-elf"
 run-s3 = "run --release --features esp32s3 --target xtensa-esp32s3-none-elf"
-build-s31 = "build --release --features esp32s31 --target riscv32imafc-unknown-none-elf"
-run-s31 = "run --release --features esp32s31 --target riscv32imafc-unknown-none-elf"
+build-s31 = "build --release --features esp32s31,classic --target riscv32imafc-unknown-none-elf"
+run-s31 = "run --release --features esp32s31,classic --target riscv32imafc-unknown-none-elf"
+build-s31-le = "build --release --features esp32s31 --target riscv32imafc-unknown-none-elf"
+run-s31-le = "run --release --features esp32s31 --target riscv32imafc-unknown-none-elf"
 
 [target.xtensa-esp32s3-none-elf]
 runner = "espflash flash --monitor --chip esp32s3"

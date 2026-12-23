@@ -1,0 +1,15 @@
+[package]
+name = "vkm-classic"
+version = "0.1.0"
+edition = "2021"
+description = "Bluetooth Classic HID host for vkm, without I/O: HCI packets in, HCI packets and input reports out"
+
+[dependencies]
+# L2CAP for BR/EDR. The same crate Espressif's own Bluetooth Classic example uses.
+bt-classic = { git = "https://github.com/zompinc/bt-classic", rev = "1a5587a2b46e8179559e4efd85d821c4a7ee8160" }
+bt-hci = { version = "0.11", default-features = false }
+heapless = "0.9"
+
+[dev-dependencies]
+# The example parses the report descriptor it is given, as the firmware does.
+vkm-core = { path = "../core" }
