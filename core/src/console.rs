@@ -91,7 +91,7 @@ pub static COMMANDS: &[Node] = &[
             leaf("dynamic", "[hosts]", "the other connected hosts, while the one in use gets input"),
             leaf("all", "[hosts]", "every connected host; [hosts] limits any of these to some, e.g. 'usb ble1 ble3'"),
             leaf("every", "<seconds>", "the longest a host goes without input before it gets some (1-600)"),
-            leaf("with", "mouse | key [name]", "what they get: a small pointer movement, or a tap of ctrl, shift, alt, gui, f13-f24 or 0x.."),
+            leaf("with", "mouse | key [name] | both [name]", "what they get: a small pointer movement, a tap of ctrl, shift, alt, gui, f13-f24 or 0x.., or both"),
         ],
     ),
     group(
@@ -321,17 +321,17 @@ pub fn parse(line: &str) -> Result<Option<Command>, &'static str> {
         }
         ("awake", Some("with")) => Command::AwakeWith(match (t.next(), t.next()) {
             (Some("mouse"), None) => AwakeWith::Mouse,
-            (Some("key"), None) => AwakeWith::CTRL,
-            (Some("key"), Some(name)) => {
-                AwakeWith::parse_key(name).ok_or("expected a key: ctrl, shift, alt, gui, f13-f24 or a usage in hex (0x..)")?
-            }
-            _ => return Err("awake with mouse | key [name]"),
+            (Some(word @ ("key" | "both")), name) => name
+                .map_or(Some(AwakeWith::CTRL), AwakeWith::parse_key)
+                .ok_or("expected a key: ctrl, shift, alt, gui, f13-f24 or a usage in hex (0x..)")?
+                .with_mouse(word == "both"),
+            _ => return Err("awake with mouse | key [name] | both [name]"),
         }),
         ("awake", Some(mode)) => Command::Awake {
             mode: AwakeMode::ALL
                 .into_iter()
                 .find(|m| m.name() == mode)
-                .ok_or("awake off | active | dynamic | all [hosts] | every <seconds> | with mouse | with key [name]")?,
+                .ok_or("awake off | active | dynamic | all [hosts] | every <seconds> | with mouse | key [name] | both [name]")?,
             hosts: parse_hosts(t.by_ref()).ok_or("expected hosts: usb, ble1, ble2, ... or none for all of them")?,
         },
         ("hidpp", Some("ping")) => Command::HidppPing { slot: slot(t.next())? },
@@ -779,7 +779,10 @@ mod tests {
         assert_eq!(parse("awake with mouse"), Ok(Some(Command::AwakeWith(AwakeWith::Mouse))));
         assert_eq!(parse("awake with key"), Ok(Some(Command::AwakeWith(AwakeWith::CTRL))));
         assert_eq!(parse("awake with key f15"), Ok(Some(Command::AwakeWith(AwakeWith::Key(0x6A)))));
+        assert_eq!(parse("awake with both"), Ok(Some(Command::AwakeWith(AwakeWith::Both(0xE0)))));
+        assert_eq!(parse("awake with both f15"), Ok(Some(Command::AwakeWith(AwakeWith::Both(0x6A)))));
         assert!(parse("awake with").is_err() && parse("awake with key f1").is_err());
+        assert!(parse("awake with both f1").is_err() && parse("awake with mouse ctrl").is_err());
         assert_eq!(parse("awake every 600"), Ok(Some(Command::AwakeEvery { seconds: 600 })));
         assert!(parse("awake every 0").is_err() && parse("awake every 601").is_err() && parse("awake maybe").is_err());
         assert_eq!(parse("radio slot 2500"), Ok(Some(Command::RadioSlot { us: 2500 })));

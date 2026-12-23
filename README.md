@@ -177,7 +177,7 @@ First-time setup:
 | `host pair` / `list` / `forget <slot>` / `disable <slot>` / `enable <slot>` | Bluetooth hosts; a disabled one stays paired but the dongle refuses it, see [Disabled hosts](#disabled-hosts) |
 | `switch [recent\|next\|usb\|ble1…ble4]` | choose where input goes; `recent` is what the button does |
 | `hotkey record <action>` / `list` / `set <n> <action>` / `clear <n>` / `cancel` | hotkeys; actions are `recent`, `next`, `usb`, `ble1`…`ble4` and `awake` (keep-awake on or off) |
-| `awake off\|active\|dynamic\|all [hosts]` / `every <seconds>` / `with mouse` / `with key [name]` | keep computers awake, see [Keep-awake](#keep-awake) |
+| `awake off\|active\|dynamic\|all [hosts]` / `every <seconds>` / `with mouse` / `with key [name]` / `with both [name]` | keep computers awake, see [Keep-awake](#keep-awake) |
 | `button list <slot>` / `map <slot> <button> <as>` / `clear <slot> <button>` | remap a Logitech device's buttons (HID++): `button map 1 dpi middle` makes one button act as another; stored and sent again on every connect |
 | `button divert <slot> <button> [output]` | make such a button usable in hotkeys, and choose what hosts see of it; `button map 1 dpi switch` diverts it and adds the hotkey in one go |
 | `radio measure [seconds]` / `slot <microseconds>` / `rhythm [on\|off]` | timing of the links, see [Radio time](#radio-time) |
@@ -261,7 +261,10 @@ mode applies to all of them.
 and back. `awake with key` taps Ctrl. `awake with key <name>` taps another key:
 `shift`, `alt`, `gui`, `f13` to `f24`, or any usage of the HID keyboard page in
 hex (`0x47`). Repeated Shift taps may bring up Sticky Keys on Windows, and `gui`
-opens the Start menu there. The dongle sends the host in use neither pointer
+opens the Start menu there. `awake with both` does both, the pointer movement
+and then a tap of Ctrl, and `awake with both <name>` taps another key. Use it
+when one computer only reacts to the pointer and another only to a key. The
+dongle sends the host in use neither pointer
 movement nor key taps while you hold a mouse button. It also sends that host no
 key tap while you hold anything.
 
@@ -344,7 +347,11 @@ All links share one radio. The order of priority is smooth input,
 then immediate switching between connected hosts, and only then quick
 reconnection of devices that are away. So the dongle keeps idle links quiet:
 
-- It only advertises while a paired host is away or `host pair` is open.
+- It only advertises while a paired host is away or `host pair` is open. While
+  a keyboard or mouse is sending input to a host, it advertises every 417.5 ms
+  instead of every 160 ms, because each advertisement can cost that input a
+  turn. A host that comes back while you are working on another one then takes
+  a few seconds longer to connect.
 - It only looks for paired keyboards and mice that are away while no input
   has arrived for a second, and stops the moment input resumes. A device
   that wakes up while another is in constant use connects at the next pause.

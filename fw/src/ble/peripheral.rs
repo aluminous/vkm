@@ -156,44 +156,46 @@ async fn worker<'a>(ctx: &'a Ctx<'a>, server: &Server<'_>, advertising: &Adverti
     loop {
         // Holding the lock while advertising means one worker advertises
         // and the others wait their turn.
-        // Advertising takes radio time away from the keyboards and mice,
-        // so only do it while it can be useful (see `advertising_needed`).
-        while !advertising_needed() {
-            Timer::after_millis(250).await;
-        }
         let conn = {
             let mut peripheral = advertising.lock().await;
-            // While pairing is open the dongle shows itself twice: as the
-            // keyboard and mouse that hosts pair with, and under a second
-            // address as "VKM Configurator". A phone that is already a host then
-            // reaches the configuration service over a link of its own.
-            // (Chrome on Android cannot use the service on the link that
-            // Android's own keyboard handling is using.)
-            let pairing = shared::read_status(|s| s.host_pairing);
-            // Start over when there is no more need, or when the pairing
-            // window opens or closes, which changes what is shown.
-            let changed = async {
-                while advertising_needed() && shared::read_status(|s| s.host_pairing) == pairing {
-                    Timer::after_millis(100).await;
+            // A host can connect just as an advertisement is stopped, to
+            // start another or because input began. Nobody has taken that
+            // connection: the host would be left with a dongle that says
+            // nothing, and the dongle would go on looking for it.
+            if let Some(stranded) = peripheral.try_accept() {
+                Ok(stranded)
+            } else {
+                // Advertising takes radio time away from the keyboards and
+                // mice, so only do it while it can be useful (see
+                // `advertising_wanted`).
+                let Some(pace) = advertising_wanted() else {
+                    drop(peripheral);
+                    Timer::after_millis(250).await;
+                    continue;
+                };
+                // While pairing is open the dongle shows itself twice: as the
+                // keyboard and mouse that hosts pair with, and under a second
+                // address as "VKM Configurator". A phone that is already a
+                // host then reaches the configuration service over a link of
+                // its own. (Chrome on Android cannot use the service on the
+                // link that Android's own keyboard handling is using.)
+                let pairing = shared::read_status(|s| s.host_pairing);
+                // Start over when there is no more need, when input starts or
+                // stops, which changes how often, or when the pairing window
+                // opens or closes, which changes what is shown.
+                let changed = async {
+                    while advertising_wanted() == Some(pace) && shared::read_status(|s| s.host_pairing) == pairing {
+                        Timer::after_millis(100).await;
+                    }
+                };
+                match select(advertise(&mut peripheral, ctx.stack, pairing, ctx.setup_addr, pace), changed).await {
+                    Either::First(conn) => conn,
+                    Either::Second(()) => continue,
                 }
-            };
-            match select(advertise(&mut peripheral, ctx.stack, pairing, ctx.setup_addr), changed).await {
-                Either::First(conn) => conn,
-                Either::Second(()) => continue,
             }
         };
         match conn {
-            Ok(conn) => match conn.with_attribute_server(server) {
-                Ok(conn) => {
-                    // Only the set-up identity has an address of its own.
-                    let setup = conn.raw().local_address().is_some();
-                    session(ctx, server, &conn, setup).await
-                }
-                Err(e) => {
-                    defmt::warn!("gatt attach failed: {}", e);
-                    shared::trace(format_args!("connection dropped: no room in the GATT server"));
-                }
-            },
+            Ok(conn) => serve(ctx, server, conn).await,
             Err(e) => {
                 defmt::warn!("advertising failed: {}", defmt::Debug2Format(&e));
                 shared::trace(format_args!("advertising failed: {:?}", e));
@@ -203,12 +205,55 @@ async fn worker<'a>(ctx: &'a Ctx<'a>, server: &Server<'_>, advertising: &Adverti
     }
 }
 
-/// Pairing is open, or a paired host is away and looking for it disturbs
-/// nothing: no keyboard or mouse is sending input, or the input has
-/// nowhere to go anyway. Smooth input comes before reconnecting hosts.
-fn advertising_needed() -> bool {
+/// Looks after a connection until it ends.
+async fn serve<'a>(ctx: &'a Ctx<'a>, server: &Server<'_>, conn: Connection<'a, Pool>) {
+    match conn.with_attribute_server(server) {
+        Ok(conn) => {
+            // Only the set-up identity has an address of its own.
+            let setup = conn.raw().local_address().is_some();
+            session(ctx, server, &conn, setup).await
+        }
+        Err(e) => {
+            defmt::warn!("gatt attach failed: {}", e);
+            shared::trace(format_args!("connection dropped: no room in the GATT server"));
+        }
+    }
+}
+
+/// How often the dongle shows itself to hosts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    /// Nothing is disturbed by it.
+    Quick,
+    /// A keyboard or mouse is sending input to a host: each advertisement
+    /// can cost it a turn on the radio, so leave most of the time to it.
+    Slow,
+}
+
+impl Pace {
+    fn interval(self) -> Duration {
+        match self {
+            Pace::Quick => Duration::from_millis(160),
+            // One of the intervals Apple recommends to accessories. Hosts
+            // look for known devices in short windows, so finding the dongle
+            // at this pace can take them several seconds.
+            Pace::Slow => Duration::from_micros(417_500),
+        }
+    }
+}
+
+/// Whether to advertise, and how often. The dongle advertises while pairing
+/// is open or a paired host is away. It does so slowly while a keyboard or
+/// mouse is sending input that has somewhere to go: smooth input comes
+/// before reconnecting hosts. It does not stop then, or a host that comes
+/// back while another one is in constant use would stay away for as long.
+fn advertising_wanted() -> Option<Pace> {
     let (pairing, away) = shared::read_status(|s| (s.host_pairing, s.hosts.iter().any(|h| h.paired && !h.connected && !h.disabled)));
-    pairing || (away && (shared::input_quiet() || !shared::target_ready(shared::active_target())))
+    if pairing || (away && (shared::input_quiet() || !shared::target_ready(shared::active_target()))) {
+        Some(Pace::Quick)
+    } else {
+        away.then_some(Pace::Slow)
+    }
 }
 
 /// Advertises until something connects: as the keyboard and mouse, and
@@ -218,6 +263,7 @@ async fn advertise<'a>(
     stack: &Stack<'_, Ctrl, Pool>,
     with_setup: bool,
     setup_addr: BdAddr,
+    pace: Pace,
 ) -> Result<Connection<'a, Pool>, BleHostError<nrf_sdc::Error>> {
     let mut hid = [0u8; 31];
     let hid_len = AdStructure::encode_slice(
@@ -241,10 +287,15 @@ async fn advertise<'a>(
     let mut setup_scan = [0u8; 31];
     let setup_scan_len =
         AdStructure::encode_slice(&[AdStructure::CompleteLocalName(SETUP_NAME.as_bytes())], &mut setup_scan)?;
+    let params = AdvertisementParameters {
+        interval_min: pace.interval(),
+        interval_max: pace.interval(),
+        ..Default::default()
+    };
     // Both use the old packet format, which every host understands.
     let sets = [
         AdvertisementSet {
-            params: Default::default(),
+            params,
             data: Advertisement::ConnectableScannableUndirected {
                 adv_data: &hid[..hid_len],
                 scan_data: &[],
@@ -252,7 +303,7 @@ async fn advertise<'a>(
             address: None,
         },
         AdvertisementSet {
-            params: Default::default(),
+            params,
             data: Advertisement::ConnectableScannableUndirected {
                 adv_data: &setup[..setup_len],
                 scan_data: &setup_scan[..setup_scan_len],

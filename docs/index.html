@@ -162,8 +162,8 @@
         <span class="detail">s at most</span>
       </div>
       <div class="row wrap" id="awake-hosts" hidden></div>
-      <p class="note">A host that has received nothing gets a pointer movement of a few pixels and back, or
-        a tap of a key, after a random wait of up to that long. A computer kept awake may also not lock
+      <p class="note">A host that has received nothing gets a pointer movement of a few pixels and back,
+        a tap of a key, or both, after a random wait of up to that long. A computer kept awake may also not lock
         itself.</p>
     </section>
 
@@ -296,9 +296,15 @@ const AWAKE_MODES = [
   ["off", "Off"], ["active", "Only the host in use"],
   ["dynamic", "Other hosts while one is in use"], ["all", "All connected hosts"],
 ];
+const AWAKE_KEYS = [
+  ["ctrl", "Ctrl key"], ["shift", "Shift key"],
+  ...Array.from({ length: 12 }, (_, i) => ["f" + (13 + i), "F" + (13 + i) + " key"]),
+];
+// "both" needs firmware that knows it; earlier firmware answers with an error and keeps its setting.
 const AWAKE_INPUTS = [
-  ["mouse", "Mouse move"], ["key ctrl", "Ctrl key"], ["key shift", "Shift key"],
-  ...Array.from({ length: 12 }, (_, i) => ["key f" + (13 + i), "F" + (13 + i) + " key"]),
+  ["mouse", "Mouse move"],
+  ...AWAKE_KEYS.map(([key, label]) => ["key " + key, label]),
+  ...AWAKE_KEYS.map(([key, label]) => ["both " + key, "Mouse move and " + label]),
 ];
 // What a diverted button can be sent to the host as ("auto" is offered separately).
 const BUTTON_OUTPUTS = [
