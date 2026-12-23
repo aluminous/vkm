@@ -1,0 +1,94 @@
+[package]
+name = "vkm-fw-esp"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "vkm firmware for the ESP32-S3 and ESP32-S31"
+
+[features]
+default = []
+# Exactly one chip.
+esp32s3 = [
+    "esp-hal/esp32s3",
+    "esp-rtos/esp32s3",
+    "esp-radio/esp32s3",
+    "esp-alloc/esp32s3",
+    "esp-log/esp32s3",
+    "esp-bootloader-esp-idf/esp32s3",
+]
+esp32s31 = [
+    "esp-hal/esp32s31",
+    "esp-rtos/esp32s31",
+    "esp-radio/esp32s31",
+    "esp-alloc/esp32s31",
+    "esp-log/esp32s31",
+    "esp-bootloader-esp-idf/esp32s31",
+    "embassy-usb/high-speed",
+]
+# ESP32-S3-DevKitC-1 v1.1, whose colour LED is on GPIO38 instead of GPIO48.
+devkitc-v1-1 = []
+# Diagnostic: start USB, button and LED but not Bluetooth.
+usb-only = []
+
+[dependencies]
+vkm-core = { path = "../core" }
+
+esp-hal = { version = "1.3.0", features = ["defmt", "unstable", "embassy-time-05"] }
+esp-rtos = { version = "0.5.0", features = ["embassy", "esp-radio", "esp-alloc", "defmt"] }
+esp-radio = { version = "1.0.0-rc.0", features = ["ble", "defmt", "unstable"] }
+esp-alloc = { version = "0.12.0", features = ["defmt"] }
+esp-log = { version = "0.1.0", features = ["defmt"] }
+esp-bootloader-esp-idf = { version = "0.7.0", features = ["defmt", "unstable-hal", "embedded-storage"] }
+
+embassy-executor = { version = "0.10", features = ["defmt"] }
+embassy-time = { version = "0.5", features = ["defmt", "defmt-timestamp-uptime"] }
+embassy-futures = "0.1.1"
+embassy-sync = { version = "0.8", features = ["defmt"] }
+embassy-usb = { version = "0.7", default-features = false, features = ["device", "defmt", "max-interface-count-6", "max-handler-count-8"] }
+
+bt-hci = { version = "0.11", default-features = false, features = ["defmt"] }
+# The same revisions as the nRF firmware in ../fw: the modules shared with
+# it are written against them.
+trouble-host = { git = "https://github.com/embassy-rs/trouble.git", rev = "7bc1aea52117a454bf70919fd6281227357fc1f5", default-features = false, features = [
+    "defmt",
+    "derive",
+    "gatt",
+    "peripheral",
+    "central",
+    "scan",
+    "security",
+    "legacy-pairing",
+    "extended-advertising",
+    "per-connection-address",
+    "serde",
+    "default-packet-pool",
+    "default-packet-pool-size-32",
+    "default-packet-pool-mtu-251",
+    "gatt-client-notification-queue-size-16",
+    "connection-event-queue-size-8",
+] }
+embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c" }
+embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", features = [
+    "embassy-crypto-aes128-ecb",
+    "embassy-crypto-aes128-cmac",
+    "embassy-crypto-p256-ecdh",
+] }
+rand_chacha = { version = "0.3", default-features = false }
+
+embedded-storage = "0.3.1"
+embedded-storage-async = "0.4.1"
+sequential-storage = { version = "7.1.0", features = ["postcard"] }
+serde = { version = "1.0.228", default-features = false, features = ["derive"] }
+heapless = { version = "0.9", features = ["serde"] }
+static_cell = "2"
+
+defmt = "1.0"
+
+[profile.release]
+debug = 2
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+
+[profile.dev]
+opt-level = "s"

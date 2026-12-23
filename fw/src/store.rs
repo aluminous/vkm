@@ -1,14 +1,15 @@
-//! Pairings and settings in the last three pages of application flash.
+//! Pairings and settings in a few pages of flash that are set aside for them.
 
 use core::ops::Range;
 
 use heapless::{String, Vec};
-use nrf_mpsl::Flash;
 use sequential_storage::cache::NoCache;
 use sequential_storage::map::{MapConfig, MapStorage, PostcardValue};
 use serde::{Deserialize, Serialize};
 use trouble_host::prelude::*;
 use vkm_core::hotkey::{Trigger, MAX_HOTKEYS};
+
+use crate::platform::Flash;
 
 /// Largest serialized client attribute table kept for a host.
 pub const CCCD_MAX: usize = 64;
@@ -141,18 +142,13 @@ impl Key {
 }
 
 pub struct Store {
-    map: MapStorage<u8, Flash<'static>, NoCache>,
+    map: MapStorage<u8, Flash, NoCache>,
     buf: [u8; 384],
 }
 
 impl Store {
-    pub fn new(flash: Flash<'static>) -> Self {
-        extern "C" {
-            static __storage_start: u8;
-            static __storage_end: u8;
-        }
-        let range: Range<u32> =
-            (core::ptr::addr_of!(__storage_start) as u32)..(core::ptr::addr_of!(__storage_end) as u32);
+    /// `range` is the part of the flash that is ours, in whole pages.
+    pub fn new(flash: Flash, range: Range<u32>) -> Self {
         Self {
             map: MapStorage::new(flash, MapConfig::new(range), NoCache::new()),
             buf: [0; 384],

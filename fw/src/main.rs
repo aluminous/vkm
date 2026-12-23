@@ -29,6 +29,7 @@ mod ble;
 mod console;
 mod crash;
 mod csprng;
+mod platform;
 mod shared;
 mod store;
 mod ui;
@@ -105,29 +106,29 @@ async fn main(spawner: Spawner) {
             (0x4000_0400 as *mut u32).write_volatile(reasons);
         }
     }
-    paint_stack();
+    platform::paint_stack();
     shared::trace(format_args!("--- started, reset reasons {:#x} ---", shared::RESET_REASONS.load(core::sync::atomic::Ordering::Relaxed)));
     if !cfg!(feature = "bringup") {
         // A hang ends in a restart instead of a dead dongle.
-        watchdog::start(8);
+        platform::watchdog::start(8);
     }
     // After a crash during bring-up, come up with USB only and say why.
     let mut report_only = crash::init() && cfg!(feature = "bringup");
     if cfg!(feature = "bringup") {
-        if watchdog::fired() {
+        if platform::watchdog::fired() {
             if crash::stage() >= STAGE_REPORT {
                 // Even the crash report hung: wait for a new build.
-                reboot_to_bootloader();
+                platform::reboot_to_bootloader();
             }
             crash::record(format_args!("stage {}: hung (watchdog)", crash::stage()));
             crash::init();
             report_only = true;
         }
-        watchdog::start(20);
+        platform::watchdog::start(20);
     }
     stage(if report_only { STAGE_REPORT } else { 0 });
     if report_only {
-        REPORT_ONLY.store(true, core::sync::atomic::Ordering::Relaxed);
+        platform::REPORT_ONLY.store(true, core::sync::atomic::Ordering::Relaxed);
         config.hfclk_source = embassy_nrf::config::HfclkSource::ExternalXtal;
     }
     let p = embassy_nrf::init(config);
@@ -146,8 +147,8 @@ async fn main(spawner: Spawner) {
     if report_only {
         usb::start(spawner, nrf_usb::Driver::new(p.USBD, Irqs, vbus), "CRASH", true);
         spawner.spawn(defmt::unwrap!(ui::task(
-            Input::new(p.P1_06, Pull::Up),
-            ui::Leds {
+            platform::Button(Input::new(p.P1_06, Pull::Up)),
+            platform::Leds {
                 usb: Output::new(p.P0_06, Level::High, OutputDrive::Standard),
                 red: Output::new(p.P0_08, Level::Low, OutputDrive::Standard),
                 green: Output::new(p.P1_09, Level::High, OutputDrive::Standard),
@@ -207,7 +208,7 @@ async fn main(spawner: Spawner) {
     let button = Input::new(p.P1_06, Pull::Up);
     embassy_time::Timer::after_millis(5).await;
     let held = button.is_low();
-    let mut store = store::Store::new(mpsl::Flash::take(mpsl, p.NVMC));
+    let mut store = store::Store::new(mpsl::Flash::take(mpsl, p.NVMC), platform::storage_range());
     let stored = store.usb_console().await;
     shared::USB_CONSOLE_STORED.store(stored, core::sync::atomic::Ordering::Relaxed);
     let console = stored || held || cfg!(feature = "bringup");
@@ -224,8 +225,8 @@ async fn main(spawner: Spawner) {
     // nRF52840 Dongle: SW1 on P1.06; LD1 green on P0.06; LD2 red P0.08,
     // green P1.09, blue P0.12. All active low.
     spawner.spawn(defmt::unwrap!(ui::task(
-        button,
-        ui::Leds {
+        platform::Button(button),
+        platform::Leds {
             usb: Output::new(p.P0_06, Level::High, OutputDrive::Standard),
             red: Output::new(p.P0_08, Level::High, OutputDrive::Standard),
             green: Output::new(p.P1_09, Level::High, OutputDrive::Standard),
@@ -256,35 +257,11 @@ async fn main(spawner: Spawner) {
             // Without Bluetooth there is no way in except the bootloader.
             defmt::error!("controller: {}", defmt::Debug2Format(&e));
             shared::trace(format_args!("controller did not start: {:?}", e));
-            reboot_to_bootloader()
+            platform::reboot_to_bootloader()
         }
     };
 
     ble::run(controller, store, Address::random(addr)).await
-}
-
-/// Restart into Nordic's USB bootloader, if the dongle has one.
-///
-/// The dongle's stock bootloader enters DFU mode only after a *pin* reset,
-/// so the board wires P0.19 to the RESET pin for firmware to pull. The
-/// retained register is set as well for bootloaders built to check it.
-/// Without a bootloader this is just a reboot.
-pub fn reboot_to_bootloader() -> ! {
-    const GPREGRET: *mut u32 = 0x4000_051C as *mut u32;
-    const BOOTLOADER_DFU_START: u32 = 0xB1;
-    const P0_OUTCLR: *mut u32 = 0x5000_050C as *mut u32;
-    const P0_DIRSET: *mut u32 = 0x5000_0518 as *mut u32;
-    const SELF_RESET_PIN: u32 = 1 << 19;
-    // SAFETY: GPREGRET is a plain retained register, and P0.19 has no other
-    // use on this board; nothing else runs after this point.
-    unsafe {
-        GPREGRET.write_volatile(BOOTLOADER_DFU_START);
-        P0_OUTCLR.write_volatile(SELF_RESET_PIN);
-        P0_DIRSET.write_volatile(SELF_RESET_PIN);
-    }
-    // If pin reset is not enabled the line above does nothing: reboot anyway.
-    cortex_m::asm::delay(6_400_000);
-    cortex_m::peripheral::SCB::sys_reset()
 }
 
 /// A switch that locks up is worse than one that blips: log and restart.
@@ -293,7 +270,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     defmt::error!("panic: {}", defmt::Display2Format(info));
     crash::record(format_args!("stage {}: {}", crash::stage(), info));
     cortex_m::asm::delay(8_000_000);
-    restart()
+    platform::restart()
 }
 
 fn stage(n: u32) {
@@ -302,78 +279,6 @@ fn stage(n: u32) {
 
 /// Stage value while showing a crash report.
 const STAGE_REPORT: u32 = 100;
-
-/// Bring-up builds run the hardware watchdog, so that a hang (which no
-/// panic handler sees) also ends in a crash report. It is fed only while
-/// the USB host is talking to us.
-mod watchdog {
-    const WDT: usize = 0x4001_0000;
-    const RESETREAS: *mut u32 = 0x4000_0400 as *mut u32;
-    const DOG: u32 = 1 << 1;
-
-    /// True if the last reset was the watchdog's. Clears the flag.
-    pub fn fired() -> bool {
-        // SAFETY: RESETREAS is read, and cleared by writing ones.
-        unsafe {
-            let fired = RESETREAS.read_volatile() & DOG != 0;
-            RESETREAS.write_volatile(DOG);
-            fired
-        }
-    }
-
-    pub fn start(seconds: u32) {
-        // SAFETY: nothing else in the firmware touches the watchdog.
-        unsafe {
-            ((WDT + 0x504) as *mut u32).write_volatile(seconds * 32768); // CRV
-            ((WDT + 0x508) as *mut u32).write_volatile(1); // RREN: channel 0
-            ((WDT + 0x50C) as *mut u32).write_volatile(1); // CONFIG: run in sleep, pause in debug
-            (WDT as *mut u32).write_volatile(1); // TASKS_START
-        }
-    }
-
-    pub fn feed() {
-        // SAFETY: the reload request register only accepts this value.
-        unsafe { ((WDT + 0x600) as *mut u32).write_volatile(0x6E52_4635) };
-    }
-}
-
-extern "C" {
-    static mut __sheap: u32;
-}
-const STACK_PAINT: u32 = 0xA5A5_5A5A;
-
-/// Fill the unused stack with a pattern, so that `stack_free` can tell
-/// how far the stack has ever reached.
-fn paint_stack() {
-    let here = cortex_m::register::msp::read() as usize - 256;
-    // SAFETY: the memory between the end of static data and the stack
-    // pointer (less a margin) is unused.
-    unsafe {
-        let mut at = core::ptr::addr_of_mut!(__sheap);
-        while (at as usize) < here {
-            at.write_volatile(STACK_PAINT);
-            at = at.add(1);
-        }
-    }
-}
-
-/// Bytes of stack never used since start-up.
-pub fn stack_free() -> usize {
-    // SAFETY: reads only.
-    unsafe {
-        // The very first word is written by something at start-up.
-        let start = core::ptr::addr_of_mut!(__sheap).add(1);
-        let mut at = start;
-        while (at as usize) < 0x2003_FFC0 && at.read_volatile() == STACK_PAINT {
-            at = at.add(1);
-        }
-        at as usize - start as usize
-    }
-}
-
-pub fn feed_watchdog() {
-    watchdog::feed();
-}
 
 #[cortex_m_rt::exception]
 unsafe fn HardFault(frame: &cortex_m_rt::ExceptionFrame) -> ! {
@@ -403,19 +308,6 @@ unsafe fn HardFault(frame: &cortex_m_rt::ExceptionFrame) -> ! {
         frame.r1(),
         callers
     ));
-    restart()
+    platform::restart()
 }
 
-/// Set while running the USB-only crash report (bring-up builds).
-static REPORT_ONLY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-/// What to do after a fatal error: restart. During probe-less bring-up a
-/// crash while already reporting a crash goes back to the bootloader, so
-/// that a fixed build can be sent.
-fn restart() -> ! {
-    if REPORT_ONLY.load(core::sync::atomic::Ordering::Relaxed) {
-        reboot_to_bootloader()
-    } else {
-        cortex_m::peripheral::SCB::sys_reset()
-    }
-}

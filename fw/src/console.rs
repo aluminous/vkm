@@ -12,6 +12,7 @@ use vkm_core::report::HIDPP_LONG_LEN;
 
 use crate::awake;
 use crate::ble::radio;
+use crate::platform;
 use crate::shared::{
     self, Addr, BleCmd, ButtonOp, Console, Json, BLE_CMD, LOG_ENABLED, MAX_BLE_HOSTS, MAX_DEVICES, TARGETS, VERSION,
 };
@@ -134,6 +135,9 @@ pub fn execute(mut out: Console, line: &str) {
             shared::save(&shared::AWAKE_CHANGED);
             keep_awake(out);
         }
+        Command::RadioMeasure { .. } | Command::RadioSlot { .. } if !platform::radio::TUNABLE => {
+            let _ = out.write_str("this chip's radio controller shares out its time by itself\r\n");
+        }
         Command::RadioMeasure { seconds } => {
             let _ = write!(out, "counting for {seconds} s - use the mouse and keyboard meanwhile\r\n");
             radio::MEASURE.signal(seconds);
@@ -174,8 +178,8 @@ pub fn execute(mut out: Console, line: &str) {
                 ble(out, BleCmd::UsbConsole(on));
             }
         }
-        Command::Reboot => cortex_m::peripheral::SCB::sys_reset(),
-        Command::Dfu => crate::reboot_to_bootloader(),
+        Command::Reboot => platform::reset(),
+        Command::Dfu => platform::reboot_to_bootloader(),
     }
 }
 
@@ -248,18 +252,10 @@ fn status(out: &mut Console) {
     keep_awake(out);
     hosts(out);
     devices(out);
-    let reasons = shared::RESET_REASONS.load(core::sync::atomic::Ordering::Relaxed);
     let _ = write!(out, "running for {} s since:", embassy_time::Instant::now().as_secs());
-    if reasons == 0 {
-        let _ = out.write_str(" power on");
-    }
-    for (bit, name) in [(0, "reset button"), (1, "watchdog"), (2, "restart by firmware"), (3, "processor lockup")] {
-        if reasons & (1 << bit) != 0 {
-            let _ = write!(out, " {}", name);
-        }
-    }
-    let _ = write!(out, " (0x{:x})\r\n", reasons);
-    let _ = write!(out, "stack: {} bytes never used\r\n", crate::stack_free());
+    platform::reset_cause(out);
+    let _ = out.write_str("\r\n");
+    let _ = write!(out, "stack: {} bytes never used\r\n", platform::stack_free());
     shared::read_trace(|t| {
         if !t.is_empty() {
             let _ = out.write_str("recent host-side connections (time in 0.1 s):\r\n");

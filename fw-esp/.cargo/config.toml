@@ -1,0 +1,32 @@
+# The chip is chosen on the command line, as both a feature and a target.
+# These aliases do that: `cargo +esp build-s3`, `cargo build-s31`, and
+# `run-...` to flash and watch the debug log.
+[alias]
+build-s3 = "build --release --features esp32s3 --target xtensa-esp32s3-none-elf"
+run-s3 = "run --release --features esp32s3 --target xtensa-esp32s3-none-elf"
+build-s31 = "build --release --features esp32s31 --target riscv32imafc-unknown-none-elf"
+run-s31 = "run --release --features esp32s31 --target riscv32imafc-unknown-none-elf"
+
+[target.xtensa-esp32s3-none-elf]
+runner = "espflash flash --monitor --chip esp32s3"
+rustflags = [
+  "-C", "link-arg=-Wl,-Tlinkall.x",
+  "-C", "link-arg=-Tdefmt.x",
+  "-C", "link-arg=-nostartfiles",
+]
+
+[target.riscv32imafc-unknown-none-elf]
+runner = "espflash flash --monitor --chip esp32s31"
+rustflags = [
+  "-C", "link-arg=-Tlinkall.x",
+  "-C", "link-arg=-Tdefmt.x",
+  "-C", "force-frame-pointers",
+]
+
+[env]
+DEFMT_LOG = "info"
+
+# Only the Xtensa toolchain (`+esp`) reads this: it has no prebuilt core
+# library for the ESP32-S3.
+[unstable]
+build-std = ["core", "alloc"]

@@ -16,8 +16,6 @@ use core::sync::atomic::Ordering;
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_futures::select::{select3, Either, Either3};
-use embassy_nrf::usb::vbus_detect::SoftwareVbusDetect;
-use embassy_nrf::usb::Driver;
 use embassy_usb::class::cdc_acm::device::{CdcAcmClass, Config as CdcConfig, State as CdcState};
 use embassy_usb::class::hid::device::{
     Config as HidConfig, HidReader, HidReaderWriter, HidWriter, RequestHandler, State as HidState,
@@ -33,9 +31,8 @@ use vkm_core::report::{
 };
 
 use crate::console;
+use crate::platform::{self, UsbDriver};
 use crate::shared::{self, Console, CONSOLE_USB, CONSOLE_USB_OPEN, HIDPP_TO_USB, USB_OUT};
-
-pub type UsbDriver = Driver<'static, &'static SoftwareVbusDetect>;
 
 /// pid.codes test VID/PID, for devices that are not distributed. Change
 /// these if you have your own.
@@ -268,7 +265,8 @@ async fn serial_task(serial: CdcAcmClass<'static, UsbDriver>) -> ! {
     let lines = async {
         let mut editor = LineEditor::new();
         let mut out = Console::Usb;
-        let mut buf = [0u8; 64];
+        // A whole packet must fit.
+        let mut buf = [0u8; platform::SERIAL_PACKET];
         loop {
             let read = match select3(rx.read_packet(&mut buf), control.control_changed(), shared::REDRAW_USB.wait()).await {
                 Either3::First(read) => Either::First(read),

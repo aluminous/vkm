@@ -2,4 +2,6 @@
 [toolchain]
 channel = "1.100"
 components = ["rustfmt", "clippy", "llvm-tools"]
-targets = ["thumbv7em-none-eabihf"]
+# thumbv7em: nRF52840 (fw). riscv32imafc: ESP32-S31 (fw-esp). The ESP32-S3 is
+# Xtensa, which needs Espressif's own toolchain: `cargo +esp`, see the README.
+targets = ["thumbv7em-none-eabihf", "riscv32imafc-unknown-none-elf"]

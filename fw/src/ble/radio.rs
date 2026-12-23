@@ -11,12 +11,10 @@ use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer};
 use heapless::Vec;
-use nrf_sdc::vendor::{
-    NordicCentralAclEventSpacingSet, NordicConnEventExtend, NordicEventLengthSet, NordicQosConnEventReportEnable,
-};
 use trouble_host::prelude::*;
 
 use super::{Ctx, Pool, CONNS};
+use crate::platform;
 use crate::shared::{self, Console};
 
 /// The controller sets this much time aside for every turn of every link.
@@ -43,17 +41,7 @@ pub async fn set_slots(ctx: &Ctx<'_>) {
     if core::mem::replace(&mut *done, true) {
         return;
     }
-    let us = SLOT_US.load(Ordering::Relaxed) as u32;
-    if ctx.stack.command(NordicEventLengthSet::new(us)).await.is_err() {
-        shared::trace(format_args!("radio: turn length refused"));
-    }
-    if ctx.stack.command(NordicCentralAclEventSpacingSet::new(us)).await.is_err() {
-        shared::trace(format_args!("radio: turn spacing refused"));
-    }
-    // A link with more to say may go on while nobody else needs the radio.
-    if ctx.stack.command(NordicConnEventExtend::new(true)).await.is_err() {
-        shared::trace(format_args!("radio: longer turns refused"));
-    }
+    platform::radio::set_slots(ctx.stack, SLOT_US.load(Ordering::Relaxed) as u32).await;
 }
 
 /// What a device asked for itself, and whether it did so after we had
@@ -165,14 +153,11 @@ static COUNTS: BlockingMutex<CriticalSectionRawMutex, RefCell<Vec<Turns, CONNS>>
     BlockingMutex::new(RefCell::new(Vec::new()));
 pub static MEASURE: Signal<CriticalSectionRawMutex, u8> = Signal::new();
 
-/// The controller's report about one turn of one link:
-/// `sdc_hci_subevent_vs_qos_conn_event_report_t` after its subevent code.
+/// The controller's report about one turn of one link.
 pub fn on_vendor(params: &[u8]) {
-    let [0x80, h0, h1, c0, c1, _channel, ok0, ok1, bad0, bad1, _, _, flags, ..] = *params else {
+    let Some(platform::radio::Turn { handle, counter, silent, damaged }) = platform::radio::turn(params) else {
         return;
     };
-    let word = |a, b| u16::from_le_bytes([a, b]);
-    let (handle, counter) = (word(h0, h1), word(c0, c1));
     COUNTS.lock(|counts| {
         let mut counts = counts.borrow_mut();
         let turns = match counts.iter().position(|t| t.handle == handle) {
@@ -189,8 +174,8 @@ pub fn on_vendor(params: &[u8]) {
         turns.passed += counter.wrapping_sub(turns.last) as u32;
         turns.last = counter;
         turns.held += 1;
-        turns.silent += (flags & 1 != 0 && word(ok0, ok1) == 0) as u32;
-        turns.damaged += (word(bad0, bad1) != 0) as u32;
+        turns.silent += silent as u32;
+        turns.damaged += damaged as u32;
     });
 }
 
@@ -200,12 +185,12 @@ pub async fn measure(ctx: &Ctx<'_>) -> ! {
     loop {
         let seconds = MEASURE.wait().await;
         COUNTS.lock(|c| c.borrow_mut().clear());
-        if ctx.stack.command(NordicQosConnEventReportEnable::new(true)).await.is_err() {
+        if !platform::radio::report_turns(ctx.stack, true).await {
             shared::announce(format_args!("the radio does not report its turns"));
             continue;
         }
         Timer::after_secs(seconds as u64).await;
-        let _ = ctx.stack.command(NordicQosConnEventReportEnable::new(false)).await;
+        platform::radio::report_turns(ctx.stack, false).await;
         let counts = COUNTS.lock(|c| c.borrow().clone());
         let mut out = Console::All;
         let _ = write!(out, "\r\nturns in {seconds} s, {} us set aside for each:\r\n", SLOT_US.load(Ordering::Relaxed));

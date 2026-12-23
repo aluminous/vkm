@@ -1,7 +1,9 @@
 # vkm
 
 vkm is a KVM switch, minus the video, for Bluetooth keyboards and mice. It is
-firmware in Rust for the nRF52840 Dongle (PCA10059).
+firmware in Rust for the nRF52840 Dongle (PCA10059). A port to the ESP32-S3 and
+the ESP32-S31 builds from the same source but has not run on a board yet, see
+[ESP32-S3 and ESP32-S31](#esp32-s3-and-esp32-s31).
 
 Keyboards and mice pair with the dongle instead of with a computer. The dongle
 then presents itself as a keyboard and mouse to several computers at once: the
@@ -37,10 +39,12 @@ radio, so keyboards and mice that only support Classic cannot be used.
 | --- | --- |
 | `core/` | `no_std` logic, tested on the host: HID report descriptor parser, input router (merging, switching), hotkeys, HID++ relay bookkeeping, console (line editor, tab completion, command grammar) |
 | `fw/` | The firmware: Embassy, Nordic SoftDevice Controller (`nrf-sdc`), TrouBLE host |
+| `fw/src/main.rs`, `fw/src/platform.rs` | Everything that is specific to the nRF52840 and the dongle |
 | `fw/src/usb.rs` | USB composite device |
 | `fw/src/ble/central.rs` | Scanning, pairing and relaying keyboards/mice |
 | `fw/src/ble/peripheral.rs` | Appearing as a keyboard/mouse to Bluetooth hosts; the configuration service |
 | `fw/src/shared.rs` | Queues and state shared between tasks; the switch itself |
+| `fw-esp/` | The firmware for the ESP32-S3 and ESP32-S31: its own `main.rs`, `platform.rs` and `board.rs`, and every other module of `fw/src` |
 
 ## Build and test
 
@@ -395,6 +399,82 @@ still untested:
 - The dongle does not translate a device whose report map uses usage *lists*
   (rather than ranges) for array fields. `log on` and the debug log show what
   was parsed.
+
+## ESP32-S3 and ESP32-S31
+
+**This port builds for both chips but has never run on one.** Expect to debug
+it on the first board. Nothing in it has been tried: USB, Bluetooth, storage,
+button, LED and watchdog.
+
+`fw-esp/` is a second firmware crate. Only three of its files are its own:
+`main.rs` (start-up), `platform.rs` (controller, flash, USB driver, button, LED,
+watchdog, restart) and `board.rs` (pins). All other modules are the files in
+`fw/src`, so the two firmwares behave the same wherever the chips allow it. It
+uses `esp-hal`, `esp-rtos` and Espressif's Bluetooth controller (`esp-radio`)
+under the same TrouBLE host.
+
+| | ESP32-S3 | ESP32-S31 |
+| --- | --- | --- |
+| Processor, toolchain | Xtensa, needs Espressif's Rust toolchain | RISC-V, builds with the pinned toolchain |
+| USB to the computer | full speed, GPIO19/20 (the kit's "USB" socket) | the high-speed port |
+| Button | BOOT, GPIO0 | BOOT, GPIO61 |
+| LED | the kit's colour LED on GPIO48 (GPIO38 with `--features devkitc-v1-1`) | none set, see `fw-esp/src/board.rs` |
+
+The ESP32-S31 pins come from the chip's documentation and third-party pinouts,
+not from a board at hand. Check them against your board's schematic.
+
+### Build and flash
+
+For the ESP32-S3, install Espressif's toolchain once with
+[espup](https://github.com/esp-rs/espup) (`cargo install espup && espup install`,
+then load the `export-esp.sh` it writes). For both chips, install
+`espflash` (`cargo install espflash`).
+
+```bash
+cd fw-esp
+cargo +esp build-s3     # ESP32-S3
+cargo build-s31         # ESP32-S31
+```
+
+`cargo +esp run-s3` and `cargo run-s31` build, flash with `espflash` and show
+the debug log. The aliases are in `fw-esp/.cargo/config.toml`. Add features
+after them, for example `cargo +esp build-s3 --features devkitc-v1-1`.
+
+The debug log goes out on UART0, which the development kits bring out on their
+second USB socket ("UART"). Flashing through that socket needs no button. A
+board with only the one USB socket has to be in the chip's own bootloader
+first: hold BOOT while plugging it in, or send `dfu` from a console of running
+firmware.
+
+Pairings and settings are in the `nvs` partition of the standard partition
+table. Flashing keeps them and `espflash erase-flash` removes them.
+
+### What differs from the dongle
+
+- **One LED.** USB shows as cyan, since green already means Bluetooth host 3.
+  The rest is as described under [Using it](#using-it).
+- **The serial console cannot be asked for with the button.** BOOT held while
+  plugging in starts the chip's bootloader instead of the firmware. Run
+  `console usb on` from the web configurator's console.
+- **`dfu` restarts into the chip's bootloader in ROM**, which `espflash` talks
+  to. `--features bootloader` and `--features bringup` do not exist here;
+  `--features usb-only` does.
+- **No radio tuning.** `radio slot` and `radio measure` use commands of
+  Nordic's controller, and Espressif's has no counterparts that the firmware can
+  reach. The controller shares out radio time by itself. The same goes for
+  listening at every turn to the host in use: on these chips anything a host
+  sends the dongle (keyboard LEDs, HID++, the configuration stream) may wait
+  for up to half a second, the latency the dongle asks hosts for. What the
+  dongle sends hosts is not held up.
+- **Ten radio activities at most.** The ESP32-S3's controller counts each
+  connection, each advertising identity and scanning. Three devices and four
+  hosts leave three, which is enough for pairing mode or for looking for a
+  device that is away, but with every slot in use possibly not for both at
+  once.
+- **Saving a setting stops everything for a moment.** The chip cannot run code
+  from flash while it erases a flash page, which takes some tens of
+  milliseconds. The radio may miss a few turns.
+- The ESP32-S31 also has a Bluetooth Classic radio. vkm does not use it.
 
 ## License
 

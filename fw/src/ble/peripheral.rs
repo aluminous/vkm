@@ -21,6 +21,7 @@ use vkm_core::report::{Out, BLE_REPORT_MAP, BLE_REPORT_MAP_LEN, HIDPP_LONG_LEN};
 
 use super::{Ctrl, Ctx, Pool};
 use crate::console;
+use crate::platform;
 use crate::shared::{
     self, Console, BLE_OUT, CONSOLE_CFG, CONSOLE_CFG_OPEN, HIDPP_TO_BLE, MAX_BLE_HOSTS,
 };
@@ -218,7 +219,7 @@ async fn advertise<'a>(
     stack: &Stack<'_, Ctrl, Pool>,
     with_setup: bool,
     setup_addr: BdAddr,
-) -> Result<Connection<'a, Pool>, BleHostError<nrf_sdc::Error>> {
+) -> Result<Connection<'a, Pool>, BleHostError<platform::ControllerError>> {
     let mut hid = [0u8; 31];
     let hid_len = AdStructure::encode_slice(
         &[
@@ -379,11 +380,6 @@ fn link_params() -> RequestedConnParams {
     }
 }
 
-/// The controller's "peripheral latency mode": make use of the agreed
-/// latency, or listen at every turn regardless.
-const LATENCY_ENABLE: u8 = 0;
-const LATENCY_DISABLE: u8 = 1;
-
 /// Follows what a host link is being used for.
 ///
 /// A host that is waiting should cost the keyboards and mice as little
@@ -423,11 +419,7 @@ async fn timing(
         let talking = talked.get().is_some_and(|at| now.wrapping_sub(at) < TALKING_MS);
         let skip = !(talking || connected < SETTLE_TICKS || shared::active_target() == slot as u8 + 1);
         if skipping != Some(skip) {
-            let mode = if skip { LATENCY_ENABLE } else { LATENCY_DISABLE };
-            let cmd = nrf_sdc::vendor::NordicPeripheralLatencyModeSet::new(
-                nrf_sdc::vendor::NordicPeripheralLatencyModeSetParams { handle: conn.handle(), mode },
-            );
-            if ctx.stack.command(cmd).await.is_err() {
+            if !platform::radio::skip_turns(ctx.stack, conn.handle(), skip).await {
                 shared::log(format_args!("host ble{}: could not change link attention", slot + 1));
             }
             skipping = Some(skip);

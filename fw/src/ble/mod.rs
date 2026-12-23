@@ -25,6 +25,7 @@ use vkm_core::console::CONTROL_SWITCH;
 use vkm_core::hotkey::{Does, Hotkey, Trigger, MAX_HOTKEYS};
 
 use crate::awake;
+use crate::platform;
 use crate::shared::{self, BleCmd, BLE_CMD, MAX_BLE_HOSTS, MAX_DEVICES};
 use crate::store::{Awake, ButtonMaps, Hotkeys, Key, PeerRecord, Radio, RecentOrder, Store};
 
@@ -33,7 +34,7 @@ mod central;
 mod peripheral;
 pub mod radio;
 
-pub type Ctrl = nrf_sdc::SoftdeviceController<'static>;
+pub type Ctrl = platform::Controller;
 pub type Pool = DefaultPacketPool;
 
 /// Simultaneous connections: every input device plus every Bluetooth host.
@@ -402,13 +403,13 @@ async fn control(ctx: &Ctx<'_>) -> ! {
                 ctx.store.lock().await.save_usb_console(on).await;
                 // Time for the answer to reach whoever asked.
                 Timer::after_millis(500).await;
-                cortex_m::peripheral::SCB::sys_reset();
+                platform::reset();
             }
             BleCmd::RadioSlot(us) => {
                 radio::SLOT_US.store(us, Ordering::Relaxed);
                 save_radio(ctx).await;
                 Timer::after_millis(500).await;
-                cortex_m::peripheral::SCB::sys_reset();
+                platform::reset();
             }
         }
     }
