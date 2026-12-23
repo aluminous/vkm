@@ -71,6 +71,8 @@ pub enum AwakeWith {
     Mouse,
     /// A tap of this key (keyboard page usage, modifiers included).
     Key(u8),
+    /// Both, for when some hosts only react to one and some to the other.
+    Both(u8),
 }
 
 const F13: u8 = 0x68;
@@ -81,18 +83,40 @@ impl AwakeWith {
     /// where Shift can bring up Sticky Keys and GUI opens a menu.
     pub const CTRL: AwakeWith = AwakeWith::Key(0xE0);
 
-    /// As stored; no key has the number 0.
-    pub fn to_byte(self) -> u8 {
+    /// The key that is tapped, if any.
+    pub fn key(self) -> Option<u8> {
         match self {
-            AwakeWith::Mouse => 0,
-            AwakeWith::Key(key) => key,
+            AwakeWith::Mouse => None,
+            AwakeWith::Key(key) | AwakeWith::Both(key) => Some(key),
         }
     }
 
-    pub fn from_byte(b: u8) -> Self {
-        match b {
-            0x04..=0xE7 => AwakeWith::Key(b),
+    /// Whether the pointer is moved.
+    pub fn mouse(self) -> bool {
+        !matches!(self, AwakeWith::Key(_))
+    }
+
+    /// As stored: the key, where no key has the number 0, and whether the
+    /// pointer moves as well. Two bytes because earlier firmware stored the
+    /// first one alone.
+    pub fn to_bytes(self) -> (u8, bool) {
+        (self.key().unwrap_or(0), self.mouse())
+    }
+
+    pub fn from_bytes(key: u8, mouse: bool) -> Self {
+        match (key, mouse) {
+            (0x04..=0xE7, false) => AwakeWith::Key(key),
+            (0x04..=0xE7, true) => AwakeWith::Both(key),
             _ => AwakeWith::Mouse,
+        }
+    }
+
+    /// The same key with the pointer movement, or without it.
+    pub fn with_mouse(self, mouse: bool) -> Self {
+        match (self.key(), mouse) {
+            (Some(key), true) => AwakeWith::Both(key),
+            (Some(key), false) => AwakeWith::Key(key),
+            (None, _) => AwakeWith::Mouse,
         }
     }
 
@@ -111,14 +135,15 @@ impl AwakeWith {
 
     /// As typed after `awake with`.
     pub fn write(self, out: &mut impl Write) -> core::fmt::Result {
-        let key = match self {
+        let (word, key) = match self {
             AwakeWith::Mouse => return out.write_str("mouse"),
-            AwakeWith::Key(key) => key,
+            AwakeWith::Key(key) => ("key", key),
+            AwakeWith::Both(key) => ("both", key),
         };
         match KEYS.iter().find(|(_, k)| *k == key) {
-            Some((name, _)) => write!(out, "key {name}"),
-            None if (F13..F13 + 12).contains(&key) => write!(out, "key f{}", key - F13 + 13),
-            None => write!(out, "key 0x{key:02x}"),
+            Some((name, _)) => write!(out, "{word} {name}"),
+            None if (F13..F13 + 12).contains(&key) => write!(out, "{word} f{}", key - F13 + 13),
+            None => write!(out, "{word} 0x{key:02x}"),
         }
     }
 }
@@ -173,12 +198,19 @@ mod tests {
             ("0x47", AwakeWith::Key(0x47)),
         ] {
             assert_eq!(AwakeWith::parse_key(name), Some(with));
-            assert_eq!(AwakeWith::from_byte(with.to_byte()), with);
-            let mut s = heapless::String::<16>::new();
-            with.write(&mut s).unwrap();
-            assert_eq!(s.strip_prefix("key "), Some(name));
+            for (word, with) in [("key ", with), ("both ", with.with_mouse(true))] {
+                let (key, mouse) = with.to_bytes();
+                assert_eq!(AwakeWith::from_bytes(key, mouse), with);
+                let mut s = heapless::String::<16>::new();
+                with.write(&mut s).unwrap();
+                assert_eq!(s.strip_prefix(word), Some(name));
+            }
         }
-        assert_eq!(AwakeWith::from_byte(AwakeWith::Mouse.to_byte()), AwakeWith::Mouse);
+        assert_eq!(AwakeWith::from_bytes(0, true), AwakeWith::Mouse);
+        // Earlier firmware stored the key alone: none meant the mouse.
+        assert_eq!(AwakeWith::from_bytes(0, false), AwakeWith::Mouse);
+        assert_eq!(AwakeWith::Both(0xE0).with_mouse(false), AwakeWith::CTRL);
+        assert_eq!((AwakeWith::Mouse.mouse(), AwakeWith::CTRL.mouse(), AwakeWith::Both(0xE0).mouse()), (true, false, true));
         for bad in ["", "f12", "f25", "0x01", "0xe8", "a"] {
             assert_eq!(AwakeWith::parse_key(bad), None, "{bad}");
         }

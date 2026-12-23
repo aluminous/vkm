@@ -1,8 +1,8 @@
-//! Keep-awake: moves the pointer of a host a little, or taps a key there,
-//! when it has received nothing for a while, so that the computer does not go
+//! Keep-awake: moves the pointer of a host a little, taps a key there, or
+//! both, when it has received nothing for a while, so that the computer does not go
 //! to sleep.
 
-use core::sync::atomic::{AtomicU16, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 
 use embassy_time::{Instant, Timer};
 use heapless::Vec;
@@ -14,8 +14,10 @@ use crate::shared::{self, TARGETS};
 static MODE: AtomicU8 = AtomicU8::new(AwakeMode::Dynamic as u8);
 /// What the hotkey turns on: the mode last used.
 static LAST_MODE: AtomicU8 = AtomicU8::new(AwakeMode::Dynamic as u8);
-/// An `AwakeWith` as stored; 0 is the mouse.
-static WITH: AtomicU8 = AtomicU8::new(0);
+/// An `AwakeWith` as stored: the key, 0 for none, and whether the pointer
+/// moves too.
+static WITH_KEY: AtomicU8 = AtomicU8::new(0);
+static WITH_MOUSE: AtomicBool = AtomicBool::new(true);
 /// The hosts that may be kept awake, see [`ALL_HOSTS`].
 static HOSTS: AtomicU8 = AtomicU8::new(ALL_HOSTS);
 static SECONDS: AtomicU16 = AtomicU16::new(30);
@@ -43,11 +45,13 @@ pub fn set_hosts(hosts: u8) {
 }
 
 pub fn with() -> AwakeWith {
-    AwakeWith::from_byte(WITH.load(Ordering::Relaxed))
+    AwakeWith::from_bytes(WITH_KEY.load(Ordering::Relaxed), WITH_MOUSE.load(Ordering::Relaxed))
 }
 
 pub fn set_with(with: AwakeWith) {
-    WITH.store(with.to_byte(), Ordering::Relaxed);
+    let (key, mouse) = with.to_bytes();
+    WITH_KEY.store(key, Ordering::Relaxed);
+    WITH_MOUSE.store(mouse, Ordering::Relaxed);
 }
 
 pub fn set_mode(mode: AwakeMode) {
@@ -136,9 +140,12 @@ pub async fn task() -> ! {
             // from the longer one.
             let wait = waits[i].min(seconds() as u32 * 1000);
             if mode.due(target == shared::active_target(), quiet, input, wait) {
-                match with() {
-                    AwakeWith::Mouse => nudge(target).await,
-                    AwakeWith::Key(key) => tap(target, key).await,
+                let with = with();
+                if with.mouse() {
+                    nudge(target).await;
+                }
+                if let Some(key) = with.key() {
+                    tap(target, key).await;
                 }
                 shared::log(format_args!("keep awake: {}", shared::target_name(target)));
                 moved[i] = Instant::now().as_millis() as u32;

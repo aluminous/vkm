@@ -135,8 +135,10 @@ pub async fn run(controller: Ctrl, store: Store, address: Address) -> ! {
             awake::set_mode(AwakeMode::from_index(awake.mode));
             awake::set_seconds(awake.seconds);
         }
-        if let Some(input) = store.byte(Key::AwakeInput).await {
-            awake::set_with(AwakeWith::from_byte(input));
+        if let Some(key) = store.byte(Key::AwakeInput).await {
+            // Earlier firmware stored the key alone, and none for the mouse.
+            let mouse = store.byte(Key::AwakeMouse).await.is_some_and(|mouse| mouse != 0);
+            awake::set_with(AwakeWith::from_bytes(key, mouse));
         }
         if let Some(hosts) = store.byte(Key::AwakeHosts).await {
             awake::set_hosts(hosts);
@@ -272,7 +274,9 @@ async fn save_changed(ctx: &Ctx<'_>) {
         };
         let mut store = ctx.store.lock().await;
         store.save_awake(&awake).await;
-        store.save_byte(Key::AwakeInput, awake::with().to_byte()).await;
+        let (key, mouse) = awake::with().to_bytes();
+        store.save_byte(Key::AwakeInput, key).await;
+        store.save_byte(Key::AwakeMouse, mouse as u8).await;
         store.save_byte(Key::AwakeHosts, awake::hosts()).await;
     }
     if shared::RADIO_CHANGED.swap(false, Ordering::Relaxed) {

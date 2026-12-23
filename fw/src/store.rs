@@ -108,8 +108,10 @@ pub enum Key {
     UsbConsole,
     Hotkeys,
     Awake,
-    /// What hosts are kept awake with (`AwakeWith` as a byte).
+    /// The key hosts are kept awake with (`AwakeWith::to_bytes`); 0 is none.
     AwakeInput,
+    /// Whether keep-awake moves the pointer. Absent, it does if there is no key.
+    AwakeMouse,
     /// The Bluetooth hosts that are disabled, bit n for slot n.
     HostsOff,
     /// The hosts that are kept awake (`vkm_core::awake::ALL_HOSTS`).
@@ -133,6 +135,7 @@ impl Key {
             Key::AwakeInput => 0x07,
             Key::HostsOff => 0x08,
             Key::AwakeHosts => 0x09,
+            Key::AwakeMouse => 0x0A,
             Key::Device(n) => 0x10 + n as u8,
             Key::Host(n) => 0x20 + n as u8,
             Key::Buttons(n) => 0x30 + n as u8,
