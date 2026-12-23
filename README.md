@@ -1,7 +1,7 @@
 # vkm
 
-A KVM switch, minus the video, for Bluetooth keyboards and mice — firmware in
-Rust for the nRF52840 Dongle (PCA10059).
+A KVM switch, minus the video, for Bluetooth keyboards and mice. It is
+firmware in Rust for the nRF52840 Dongle (PCA10059).
 
 Keyboards and mice pair with the dongle instead of with a computer. The dongle
 then presents itself as a keyboard/mouse to several computers at once: the one
@@ -131,11 +131,11 @@ up. The same commands are available on a serial console over USB, which is a
 debug interface and off by default: without it the dongle is a plain USB
 keyboard and mouse and nothing else. To get the serial console:
 
-- hold the dongle's button (SW1, not RESET) while plugging it in - on for
-  that power cycle only; or
-- `console usb on` (from the web configurator's console) - stored; the dongle
-  restarts with the serial port, until `console usb off`. Leave it on while
-  developing: flashing over USB starts with `dfu` on this console.
+- hold the dongle's button (SW1, not RESET) while plugging it in (on for
+  that power cycle only); or
+- `console usb on` (from the web configurator's console), which is stored; the
+  dongle restarts with the serial port, until `console usb off`. Leave it on
+  while developing: flashing over USB starts with `dfu` on this console.
 
 With the console the dongle uses a different USB product ID (1209:0001; 0002
 without), so a computer does not confuse the two layouts. Then open the port
@@ -290,12 +290,12 @@ today; USB serial or HID later without changing it):
   `device scan 8`, `button divert 1 dpi`, …). `help` lists them.
 - **From the dongle:** lines of text for a person, and lines of JSON for a
   program. A JSON line starts with `{` and has a `type`:
-  - `status` — the answer to the `json` command: version, active host,
+  - `status`: the answer to the `json` command (version, active host,
     whether pairing is open, every host and device slot, hotkeys, keep-awake
-    and radio settings.
-  - `found` (one per device) and `scan_end` — results of `device scan`.
-  - `button` (one per control) and `buttons_end` — results of `button list`.
-  - `recorded` or `record_failed` — how `hotkey record` ended.
+    and radio settings).
+  - `found` (one per device) and `scan_end`: results of `device scan`.
+  - `button` (one per control) and `buttons_end`: results of `button list`.
+  - `recorded` or `record_failed`: how `hotkey record` ended.
 
 Over Bluetooth the stream is a GATT service, `8a1f0001-3c5e-4b7a-9d2e-766b6d636667`:
 write to characteristic `8a1f0002-…` and subscribe to `8a1f0003-…`. Writes and
@@ -310,19 +310,19 @@ and pair again. (The dongle does not yet announce such changes.)
 
 ## How it behaves
 
-- **Fixed identity.** Hosts always see the same descriptors: boot keyboard,
-  mouse (8 buttons, 16-bit X/Y, wheel, pan), consumer control, and a HID++
+- Hosts always see the same descriptors: boot keyboard, mouse
+  (8 buttons, 16-bit X/Y, wheel, pan), consumer control, and a HID++
   long-message collection. Upstream reports are translated into these by
   parsing each device's report map, so the host never needs to re-enumerate.
-- **Clean switches.** On a switch the old host is told everything was
-  released, and the new host sees nothing until everything physically held
-  has been let go — no stuck or phantom keys. The press that
+- On a switch the old host is told everything was released,
+  and the new host sees nothing until everything physically held
+  has been let go, so there are no stuck or phantom keys. The press that
   completes a hotkey is never forwarded.
-- **HID++.** Messages are relayed both ways. A host can address device index
+- HID++ messages are relayed both ways. A host can address device index
   `0xFF` (the first connected HID++ device, as if directly connected) or
   `1..3` (the device in that input slot, like a receiver). Answers return to
   the host that asked.
-- **USB IDs.** `1209:0001`, the pid.codes test ID. Change `VID`/`PID` in
+- USB IDs: `1209:0001`, the pid.codes test ID. Change `VID`/`PID` in
   `fw/src/usb.rs` (and the PnP ID in `fw/src/ble/peripheral.rs`) if you want
   host software to treat it as a specific device.
 
@@ -370,7 +370,7 @@ Things learned on the first boots, then assumptions still untested:
   application's initial stack pointer when it hands over, and faults if the
   stack starts at the very end of RAM.
 - USB assumes bus power is always present (the dongle has no other supply).
-  Powered from a probe alone, the USB side simply never comes up.
+  Powered from a probe alone, the USB side never comes up.
 - Connection intervals: devices are asked for 7.5–11.25 ms. With three
   devices and four hosts the controller may need longer intervals or shorter
   event lengths to schedule everything.
