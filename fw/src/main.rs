@@ -99,10 +99,10 @@ async fn main(spawner: Spawner) {
     config.dcdc.reg0_voltage = Some(embassy_nrf::config::Reg0Voltage::_3V0);
     // SAFETY: RESETREAS is only read here; the bits are cleared by writing them back.
     unsafe {
-        let reasons = (0x4000_0400 as *mut u32).read_volatile();
+        let reasons = watchdog::RESETREAS.read_volatile();
         shared::RESET_REASONS.store(reasons, core::sync::atomic::Ordering::Relaxed);
         if !cfg!(feature = "bringup") {
-            (0x4000_0400 as *mut u32).write_volatile(reasons);
+            watchdog::RESETREAS.write_volatile(reasons);
         }
     }
     paint_stack();
@@ -303,12 +303,13 @@ fn stage(n: u32) {
 /// Stage value while showing a crash report.
 const STAGE_REPORT: u32 = 100;
 
-/// Bring-up builds run the hardware watchdog, so that a hang (which no
-/// panic handler sees) also ends in a crash report. It is fed only while
-/// the USB host is talking to us.
+/// The hardware watchdog, fed from the UI task: a hang, which no panic
+/// handler sees, ends in a restart. Bring-up builds feed it only while the
+/// USB host is talking to us, and turn its reset into a crash report.
 mod watchdog {
     const WDT: usize = 0x4001_0000;
-    const RESETREAS: *mut u32 = 0x4000_0400 as *mut u32;
+    /// Why the chip last restarted; a bit is cleared by writing it.
+    pub const RESETREAS: *mut u32 = 0x4000_0400 as *mut u32;
     const DOG: u32 = 1 << 1;
 
     /// True if the last reset was the watchdog's. Clears the flag.

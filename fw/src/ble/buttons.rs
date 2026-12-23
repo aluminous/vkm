@@ -104,7 +104,6 @@ async fn list(ctx: &Ctx<'_>, slot: usize) -> Result<(), &'static str> {
         let (remappable, divertable) = (info[7] & 0x10 != 0, info[7] & 0x20 != 0);
         let reporting = request(slot, feature, 2, &[info[3], info[4]]).await?;
         let target = u16::from_be_bytes([reporting[6], reporting[7]]);
-        let _ = write!(out, "  0x{cid:04x}  {:<10}  ", control_name(cid).unwrap_or(""));
         let diverted = reporting[5] & 0x01 != 0;
         let ours = ctx.buttons.borrow()[slot].maps.iter().find(|(c, t)| *c == cid && divert::is(*t)).map(|(_, t)| *t);
         let mut shown: heapless::String<24> = heapless::String::new();
@@ -122,6 +121,9 @@ async fn list(ctx: &Ctx<'_>, slot: usize) -> Result<(), &'static str> {
             if target == cid { 0 } else { target },
             shared::Json(&shown)
         ));
+        // After the event: a configuration tool only reads a line as JSON
+        // if nothing stands before it.
+        let _ = write!(out, "  0x{cid:04x}  {:<10}  ", control_name(cid).unwrap_or(""));
         if diverted {
             let _ = match ours {
                 Some(_) => write!(out, "for hotkeys; hosts see {shown}"),
@@ -151,7 +153,7 @@ async fn map(ctx: &Ctx<'_>, slot: usize, cid: u16, target: u16) -> Result<(), &'
     // "switch" is short for diverting it and giving it the hotkey.
     let switch = target == CONTROL_SWITCH;
     if switch && !shared::room_for(&Trigger::control(slot as u8, cid)) {
-        return Err("all 8 hotkeys are in use - 'hotkey clear <n>' first");
+        return Err(shared::HOTKEYS_FULL);
     }
     let target = if switch || target == divert::AUTO { free_output(ctx, slot, &maps) } else { target };
     if target != cid && maps.maps.push((cid, target)).is_err() {

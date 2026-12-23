@@ -66,15 +66,14 @@ pub struct Extract {
 #[derive(Clone, Debug, Default)]
 pub struct Layout {
     pub extracts: Vec<Extract, MAX_EXTRACTS>,
-    /// More fields were found than fit in `extracts`.
+    /// More fields were found than fit in `extracts`, or one field listed
+    /// more usages than are kept.
     pub truncated: bool,
     pub has_keyboard: bool,
     pub has_mouse: bool,
     pub has_consumer: bool,
     /// Has a HID++ long (0x11) input report.
     pub hidpp_long: bool,
-    /// Has a HID++ short (0x10) input report.
-    pub hidpp_short: bool,
     /// Report ID of the output report carrying the keyboard LEDs.
     pub led_report: Option<u8>,
 }
@@ -98,7 +97,10 @@ struct Offsets {
 #[derive(Default)]
 struct Local {
     /// Usages as (page, usage); page 0 means "use the global page".
-    usages: Vec<(u16, u16), 16>,
+    usages: Vec<(u16, u16), 32>,
+    /// More usages were listed than fit: the elements past the list are
+    /// unknown, not repeats of the last one.
+    dropped: bool,
     min: Option<(u16, u16)>,
     max: Option<(u16, u16)>,
 }
@@ -115,6 +117,9 @@ impl Local {
             let i = i - self.usages.len() as u32;
             let usage = (min.1 as u32 + i).min(max.1 as u32) as u16;
             return Some(fix((min.0, usage)));
+        }
+        if self.dropped {
+            return None;
         }
         // Fewer usages than elements: the last one repeats.
         self.usages.last().map(|u| fix(*u))
@@ -221,7 +226,10 @@ pub fn parse(desc: &[u8]) -> Layout {
                 };
                 match tag {
                     0x0 => {
-                        let _ = local.usages.push(usage);
+                        if local.usages.push(usage).is_err() {
+                            local.dropped = true;
+                            layout.truncated = true;
+                        }
                     }
                     0x1 => local.min = Some(usage),
                     0x2 => local.max = Some(usage),
@@ -264,7 +272,6 @@ fn input_item(layout: &mut Layout, global: &Global, local: &Local, app: (u16, u1
         if page == PAGE_HIDPP_BLE || page == PAGE_HIDPP_USB {
             match global.report_id {
                 0x11 => layout.hidpp_long = true,
-                0x10 => layout.hidpp_short = true,
                 _ => {}
             }
             return;
@@ -306,7 +313,6 @@ fn input_item(layout: &mut Layout, global: &Global, local: &Local, app: (u16, u1
             PAGE_HIDPP_BLE | PAGE_HIDPP_USB => {
                 match global.report_id {
                     0x11 => layout.hidpp_long = true,
-                    0x10 => layout.hidpp_short = true,
                     _ => {}
                 }
                 return;
@@ -429,9 +435,33 @@ mod tests {
     }
 
     #[test]
+    fn usages_past_the_kept_list_are_not_repeats_of_the_last() {
+        // Consumer page, 40 one-bit fields, each with a usage of its own.
+        let mut desc = std::vec![0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x03, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 40];
+        for usage in 0xB0..0xB0 + 40u8 {
+            desc.extend([0x09, usage]);
+        }
+        desc.extend([0x81, 0x02, 0xC0]);
+        let l = parse(&desc);
+        assert!(l.truncated);
+        let usages: std::vec::Vec<u16> = l
+            .extracts
+            .iter()
+            .map(|e| match e.kind {
+                Kind::ConsumerBit { usage } => usage,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let mut distinct = usages.clone();
+        distinct.dedup();
+        assert_eq!(usages, distinct);
+        assert_eq!(usages[0], 0xB0);
+    }
+
+    #[test]
     fn nkro_keyboard_with_consumer_and_hidpp() {
         let l = parse(NKRO);
-        assert!(l.has_keyboard && l.has_consumer && l.hidpp_long && !l.hidpp_short && !l.has_mouse);
+        assert!(l.has_keyboard && l.has_consumer && l.hidpp_long && !l.has_mouse);
         assert_eq!(l.led_report, Some(1));
         assert_eq!(l.extracts.len(), 3);
         assert_eq!(l.extracts[0].kind, Kind::Modifiers { usage_min: 0xE0 });

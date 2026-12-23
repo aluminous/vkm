@@ -86,8 +86,7 @@ pub fn tick() {
         act(action);
     }
     let since = SWITCH_HELD_SINCE.load(Ordering::Relaxed);
-    let now = embassy_time::Instant::now().as_millis() as u32;
-    if since == 0 || now.wrapping_sub(since) < LONG_PRESS_MS {
+    if since == 0 || now_ms().wrapping_sub(since) < LONG_PRESS_MS {
         return;
     }
     SWITCH_HELD_SINCE.store(0, Ordering::Relaxed);
@@ -114,8 +113,10 @@ fn diverted_held(slot: usize, msg: &Message) -> Option<Vec<Control, CONTROLS_HEL
             return None;
         }
         let held: Vec<Control, CONTROLS_HELD> = msg[3..11]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .filter_map(|cid| d.controls.iter().find(|c| c.0 == cid).copied())
             .collect();
         let was_down = core::mem::replace(&mut d.down, !held.is_empty());
@@ -131,7 +132,9 @@ fn controls_held(slot: usize, held: &[Control]) {
     act(action);
 }
 
-fn now_ms() -> u32 {
+/// Milliseconds since boot, as the timestamps kept here count them: they
+/// wrap after seven weeks, so compare with `wrapping_sub`.
+pub fn now_ms() -> u32 {
     embassy_time::Instant::now().as_millis() as u32
 }
 
@@ -155,8 +158,7 @@ pub static INPUT_SEEN: Signal<M, ()> = Signal::new();
 /// No keyboard or mouse has sent anything for a second. Radio work that
 /// would disturb input, such as looking for absent devices, waits for this.
 pub fn input_quiet() -> bool {
-    let now = embassy_time::Instant::now().as_millis() as u32;
-    now.wrapping_sub(LAST_INPUT_MS.load(Ordering::Relaxed)) >= 1000
+    now_ms().wrapping_sub(LAST_INPUT_MS.load(Ordering::Relaxed)) >= 1000
 }
 
 /// Something the status LEDs show has changed.
@@ -451,6 +453,9 @@ fn free_hotkey() -> Option<usize> {
     })
 }
 
+/// What to say when there is no room for another hotkey.
+pub const HOTKEYS_FULL: &str = "all hotkeys are in use - 'hotkey clear <n>' first";
+
 /// Whether [`add_switch_hotkey`] would find a slot.
 pub fn room_for(trigger: &Trigger) -> bool {
     hotkeys().iter().any(|(_, h)| h.trigger == *trigger) || free_hotkey().is_some()
@@ -487,7 +492,7 @@ pub fn recording() -> Option<usize> {
 }
 
 pub fn start_recording(does: Does) -> Result<(), &'static str> {
-    let slot = free_hotkey().ok_or("all 8 hotkeys are in use - 'hotkey clear <n>' first")?;
+    let slot = free_hotkey().ok_or(HOTKEYS_FULL)?;
     ROUTER.lock(|r| r.borrow_mut().start_recording(slot, does, now_ms(), &mut Outputs));
     Ok(())
 }
@@ -824,7 +829,6 @@ pub fn event(args: fmt::Arguments<'_>) {
     let _ = out.write_str("\r\n");
 }
 
-/// Print an event on every console that asked for the live log.
 /// Why the chip last restarted (its RESETREAS register); 0 is power-on.
 pub static RESET_REASONS: AtomicU32 = AtomicU32::new(0);
 
@@ -846,7 +850,7 @@ static TRACE_LOCK: Mutex<M, ()> = Mutex::new(());
 pub fn trace(args: fmt::Arguments<'_>) {
     use fmt::Write;
     let mut line: heapless::String<128> = heapless::String::new();
-    let _ = write!(line, "{:>7} ", embassy_time::Instant::now().as_millis() as u32 / 100);
+    let _ = write!(line, "{:>7} ", now_ms() / 100);
     let _ = line.write_fmt(args);
     let _ = line.push('\n');
     TRACE_LOCK.lock(|_| {
@@ -882,6 +886,7 @@ pub fn read_trace<R>(f: impl FnOnce(&str) -> R) -> R {
     f(core::str::from_utf8(&copy[..len]).unwrap_or("(unreadable)"))
 }
 
+/// Print an event on every console, if the live log is on (`log on`).
 pub fn log(args: fmt::Arguments<'_>) {
     if LOG_ENABLED.load(Ordering::Relaxed) {
         let mut out = Console::All;
@@ -899,11 +904,6 @@ pub fn announce(args: fmt::Arguments<'_>) {
     let _ = out.write_fmt(args);
     let _ = out.write_str("\r\n");
     prompt();
-}
-
-pub fn write_addr(out: &mut impl Write, addr: &[u8; 6]) {
-    let a = addr;
-    let _ = write!(out, "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", a[5], a[4], a[3], a[2], a[1], a[0]);
 }
 
 /// How the trigger of the hotkey in `slot` reads.

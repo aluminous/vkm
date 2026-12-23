@@ -58,7 +58,6 @@ embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy.git",
 ] }
 rand_chacha = { version = "0.3", default-features = false }
 
-embedded-storage-async = "0.4.1"
 sequential-storage = { version = "7.1.0", features = ["postcard"] }
 serde = { version = "1.0.228", default-features = false, features = ["derive"] }
 heapless = { version = "0.9", features = ["serde"] }

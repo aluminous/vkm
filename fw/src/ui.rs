@@ -101,9 +101,9 @@ pub async fn task(button: Input<'static>, mut leds: Leds) -> ! {
         // A Bluetooth host that was chosen but is not connected keeps
         // blinking slowly: input is going nowhere. USB without a computer
         // (a charger) stays dark.
-        let lost = active != 0 && !ready && (tick / 50) % 2 == 0;
+        let lost = active != 0 && !ready && (tick / 50).is_multiple_of(2);
         let lit = pulse > 0 || lost;
-        let fast = (tick / 10) % 2 == 0;
+        let fast = (tick / 10).is_multiple_of(2);
         set(&mut leds.usb, active == 0 && lit);
         set(&mut leds.green, active == 3 && lit);
         set(&mut leds.red, (active == 2 || active == 4) && lit);

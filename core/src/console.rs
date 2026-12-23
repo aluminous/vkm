@@ -35,7 +35,7 @@ const fn group(name: &'static str, help: &'static str, sub: &'static [Node]) -> 
 /// The command tree. `help` and tab completion are generated from it.
 pub static COMMANDS: &[Node] = &[
     leaf("help", "", "show this list"),
-    leaf("status", "", "connections, active host, switch key"),
+    leaf("status", "", "active host, hotkeys, keep-awake, hosts, devices"),
     leaf("json", "", "the status as one line of JSON, for configuration tools"),
     group(
         "device",
@@ -75,7 +75,7 @@ pub static COMMANDS: &[Node] = &[
         "hotkey",
         "keys and buttons that make the dongle switch hosts and more",
         &[
-            leaf("record", "<action>", "what is pressed next does: recent, next, usb, ble1-ble4 or awake"),
+            leaf("record", "[action]", "what is pressed next does: recent (if not given), next, usb, ble1-ble4 or awake"),
             leaf("list", "", "show the hotkeys"),
             leaf("set", "<n> <action>", "change what hotkey n does"),
             leaf("clear", "<n>", "remove a hotkey"),
@@ -117,7 +117,7 @@ pub static COMMANDS: &[Node] = &[
         "timing of the Bluetooth links",
         &[
             leaf("measure", "[seconds]", "count the turns each link gets and misses (use the mouse meanwhile)"),
-            leaf("slot", "<microseconds>", "radio time set aside per turn (1250-7500, normally 2500); restarts the dongle"),
+            leaf("slot", "<microseconds>", "radio time set aside per turn (1250-7500, normally 1250); restarts the dongle"),
             leaf("rhythm", "[on|off]", "hold mice at 7.5 ms and keyboards at 15 ms so that their turns do not collide"),
         ],
     ),

@@ -45,9 +45,7 @@ pub fn execute(mut out: Console, line: &str) {
         Command::Version => {
             let _ = write!(out, "vkm {VERSION}\r\n");
         }
-        Command::Status => {
-            status(out);
-        }
+        Command::Status => status(out),
         Command::Json => json_status(out),
         Command::DeviceList => devices(out),
         Command::HostList => hosts(out),
@@ -57,24 +55,18 @@ pub fn execute(mut out: Console, line: &str) {
         }
         Command::DevicePair { entry } => ble(out, BleCmd::PairDevice { entry }),
         Command::DeviceForget { slot } => {
-            if (slot as usize) < MAX_DEVICES {
+            if slot_exists(out, slot, MAX_DEVICES) {
                 ble(out, BleCmd::ForgetDevice { slot });
-            } else {
-                let _ = write!(out, "slots are 1..{MAX_DEVICES}\r\n");
             }
         }
         Command::HostForget { slot } => {
-            if (slot as usize) < MAX_BLE_HOSTS {
+            if slot_exists(out, slot, MAX_BLE_HOSTS) {
                 ble(out, BleCmd::ForgetHost { slot });
-            } else {
-                let _ = write!(out, "slots are 1..{MAX_BLE_HOSTS}\r\n");
             }
         }
         Command::HostEnable { slot, on } => {
-            if (slot as usize) < MAX_BLE_HOSTS {
+            if slot_exists(out, slot, MAX_BLE_HOSTS) {
                 ble(out, BleCmd::EnableHost { slot, on });
-            } else {
-                let _ = write!(out, "slots are 1..{MAX_BLE_HOSTS}\r\n");
             }
         }
         Command::HostPair => {
@@ -189,11 +181,18 @@ fn usb_console(out: &mut Console) {
     let _ = out.write_str("\r\n");
 }
 
+/// Whether there is such a slot (counted from 0); says so if not.
+fn slot_exists(out: &mut Console, slot: u8, slots: usize) -> bool {
+    let exists = (slot as usize) < slots;
+    if !exists {
+        let _ = write!(out, "slots are 1..{slots}\r\n");
+    }
+    exists
+}
+
 fn button(out: &mut Console, slot: u8, op: ButtonOp) {
-    if (slot as usize) < MAX_DEVICES {
+    if slot_exists(out, slot, MAX_DEVICES) {
         ble(out, BleCmd::Button { slot, op });
-    } else {
-        let _ = write!(out, "slots are 1..{MAX_DEVICES}\r\n");
     }
 }
 
@@ -365,7 +364,7 @@ fn hosts(out: &mut Console) {
                 let _ = out.write_str("empty\r\n");
                 continue;
             }
-            shared::write_addr(out, &host.addr);
+            let _ = write!(out, "{}", Addr(&host.addr));
             let state = match (host.disabled, host.connected) {
                 (true, _) => "disabled",
                 (false, true) => "connected",
@@ -406,8 +405,7 @@ fn devices(out: &mut Console) {
                 let _ = out.write_str("empty\r\n");
                 continue;
             }
-            shared::write_addr(out, &d.addr);
-            let _ = write!(out, "  {:<24} ", d.name.as_str());
+            let _ = write!(out, "{}  {:<24} ", Addr(&d.addr), d.name.as_str());
             if d.connected {
                 let _ = out.write_str("connected");
                 for (flag, name) in [(d.keyboard, "keyboard"), (d.mouse, "mouse"), (d.hidpp, "hid++")] {

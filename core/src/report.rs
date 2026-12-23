@@ -26,8 +26,6 @@ pub struct KeyboardReport {
 }
 
 impl KeyboardReport {
-    pub const LEN: usize = 8;
-
     pub fn to_bytes(&self) -> [u8; 8] {
         let k = &self.keys;
         [self.modifiers, 0, k[0], k[1], k[2], k[3], k[4], k[5]]
@@ -49,8 +47,6 @@ pub struct MouseReport {
 }
 
 impl MouseReport {
-    pub const LEN: usize = 7;
-
     pub fn to_bytes(&self) -> [u8; 7] {
         let x = self.x.to_le_bytes();
         let y = self.y.to_le_bytes();
@@ -65,8 +61,6 @@ pub struct ConsumerReport {
 }
 
 impl ConsumerReport {
-    pub const LEN: usize = 4;
-
     pub fn to_bytes(&self) -> [u8; 4] {
         let a = self.usages[0].to_le_bytes();
         let b = self.usages[1].to_le_bytes();

@@ -89,7 +89,7 @@ fn seen(addr: Address, rssi: i8, data: &[u8]) {
         let (ty, value) = (rest[0], &rest[1..len]);
         match ty {
             // 16-bit service UUIDs (incomplete / complete list)
-            0x02 | 0x03 => hid |= value.chunks_exact(2).any(|u| u == HID_SERVICE.to_le_bytes()),
+            0x02 | 0x03 => hid |= value.as_chunks::<2>().0.contains(&HID_SERVICE.to_le_bytes()),
             // Appearance: 0x03C0..=0x03FF is the HID category
             0x19 if value.len() == 2 => hid |= u16::from_le_bytes([value[0], value[1]]) >> 6 == 0x0F,
             0x08 | 0x09 => name = Some(value),
@@ -289,9 +289,8 @@ async fn scan(central: &mut Central<'_, Ctrl, Pool>, seconds: u8) {
             e.rssi,
             shared::Json(&e.name)
         ));
-        let _ = write!(out, "  {}  ", i + 1);
-        shared::write_addr(&mut out, &e.addr.addr.into_inner());
-        let _ = write!(out, "  {:>4} dBm  {}\r\n", e.rssi, e.name.as_str());
+        let addr = e.addr.addr.into_inner();
+        let _ = write!(out, "  {}  {}  {:>4} dBm  {}\r\n", i + 1, shared::Addr(&addr), e.rssi, e.name.as_str());
     }
     let _ = out.write_str("pair with 'device pair <n>'\r\n");
     shared::event(format_args!("{{\"type\":\"scan_end\",\"count\":{}}}", found.len()));

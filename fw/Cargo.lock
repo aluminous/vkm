@@ -1875,7 +1875,6 @@ dependencies = [
  "embassy-sync",
  "embassy-time",
  "embassy-usb",
- "embedded-storage-async",
  "heapless 0.9.4",
  "nrf-mpsl",
  "nrf-sdc",

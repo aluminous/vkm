@@ -39,7 +39,6 @@ static NEXT_SESSION: AtomicU32 = AtomicU32::new(1);
 
 /// How long `host pair` keeps the door open.
 const PAIRING_WINDOW_SECS: u64 = 120;
-/// Console bytes per notification; fits the smallest ATT MTU.
 /// Largest piece of the configuration stream sent in one notification.
 const CONFIG_CHUNK: usize = 180;
 
@@ -419,7 +418,7 @@ async fn timing(
         // Input for a host that has not asked for it goes nowhere.
         let listens = (server.hid.keyboard.should_notify(gatt), server.hid.mouse.should_notify(gatt));
         shared::with_status(|s| s.hosts[slot].listens = listens);
-        let now = embassy_time::Instant::now().as_millis() as u32;
+        let now = shared::now_ms();
         let talking = talked.get().is_some_and(|at| now.wrapping_sub(at) < TALKING_MS);
         let skip = !(talking || connected < SETTLE_TICKS || shared::active_target() == slot as u8 + 1);
         if skipping != Some(skip) {
@@ -598,7 +597,7 @@ async fn events(
                 }
             }
             GattConnectionEvent::Gatt { event } => {
-                talked.set(Some(embassy_time::Instant::now().as_millis() as u32));
+                talked.set(Some(shared::now_ms()));
                 // A known host that is talking to us over an encrypted link
                 // is ready, even if the encryption event was missed.
                 if let (Some(known), None, Ok(level)) = (known, slot.get(), raw.security_level()) {
@@ -676,10 +675,9 @@ fn assume_subscribed(server: &Server<'_>, conn: &Connection<'_, Pool>) {
         return;
     };
     let hid = &server.hid;
-    for cccd in [hid.keyboard.cccd_handle, hid.mouse.cccd_handle, hid.consumer.cccd_handle, hid.hidpp_in.cccd_handle] {
-        if let Some(cccd) = cccd {
-            let _ = table.write(cccd, 0, &[1, 0]);
-        }
+    let inputs = [hid.keyboard.cccd_handle, hid.mouse.cccd_handle, hid.consumer.cccd_handle, hid.hidpp_in.cccd_handle];
+    for cccd in inputs.into_iter().flatten() {
+        let _ = table.write(cccd, 0, &[1, 0]);
     }
     server.set_client_att_table(conn, &table.view());
     shared::trace(format_args!("no subscriptions on record: assuming input is wanted"));

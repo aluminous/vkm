@@ -5,7 +5,7 @@ use core::ops::Range;
 use heapless::{String, Vec};
 use nrf_mpsl::Flash;
 use sequential_storage::cache::NoCache;
-use sequential_storage::map::{MapConfig, MapStorage, PostcardValue};
+use sequential_storage::map::{MapConfig, MapStorage, PostcardValue, Value};
 use serde::{Deserialize, Serialize};
 use trouble_host::prelude::*;
 use vkm_core::hotkey::{Trigger, MAX_HOTKEYS};
@@ -159,9 +159,10 @@ impl Store {
         }
     }
 
-    pub async fn peer(&mut self, key: Key) -> Option<PeerRecord> {
-        match self.map.fetch_item::<PeerRecord>(&mut self.buf, &key.raw()).await {
-            Ok(record) => record,
+    /// `None` if it was never stored, or cannot be read.
+    async fn load<T: for<'d> Value<'d>>(&mut self, key: Key) -> Option<T> {
+        match self.map.fetch_item::<T>(&mut self.buf, &key.raw()).await {
+            Ok(value) => value,
             Err(_) => {
                 defmt::warn!("store: could not read record {=u8:x}", key.raw());
                 None
@@ -169,8 +170,8 @@ impl Store {
         }
     }
 
-    pub async fn save_peer(&mut self, key: Key, record: &PeerRecord) {
-        if self.map.store_item(&mut self.buf, &key.raw(), record).await.is_err() {
+    async fn save<T: for<'d> Value<'d>>(&mut self, key: Key, value: &T) {
+        if self.map.store_item(&mut self.buf, &key.raw(), value).await.is_err() {
             defmt::error!("store: could not write record {=u8:x}", key.raw());
         }
     }
@@ -181,87 +182,72 @@ impl Store {
         }
     }
 
+    pub async fn peer(&mut self, key: Key) -> Option<PeerRecord> {
+        self.load(key).await
+    }
+
+    pub async fn save_peer(&mut self, key: Key, record: &PeerRecord) {
+        self.save(key, record).await
+    }
+
     pub async fn buttons(&mut self, key: Key) -> ButtonMaps {
-        match self.map.fetch_item::<ButtonMaps>(&mut self.buf, &key.raw()).await {
-            Ok(Some(maps)) => maps,
-            _ => ButtonMaps::default(),
-        }
+        self.load(key).await.unwrap_or_default()
     }
 
     pub async fn save_buttons(&mut self, key: Key, maps: &ButtonMaps) {
-        if self.map.store_item(&mut self.buf, &key.raw(), maps).await.is_err() {
-            defmt::error!("store: could not write record {=u8:x}", key.raw());
-        }
+        self.save(key, maps).await
     }
 
     pub async fn recent(&mut self) -> Option<RecentOrder> {
-        self.map.fetch_item::<RecentOrder>(&mut self.buf, &Key::Recent.raw()).await.ok().flatten()
+        self.load(Key::Recent).await
     }
 
     pub async fn save_recent(&mut self, recent: &RecentOrder) {
-        if self.map.store_item(&mut self.buf, &Key::Recent.raw(), recent).await.is_err() {
-            defmt::error!("store: could not write the host order");
-        }
+        self.save(Key::Recent, recent).await
     }
 
     pub async fn usb_console(&mut self) -> bool {
-        match self.map.fetch_item::<Flag>(&mut self.buf, &Key::UsbConsole.raw()).await {
-            Ok(Some(flag)) => flag.0,
-            _ => USB_CONSOLE_DEFAULT,
-        }
+        self.load(Key::UsbConsole).await.map_or(USB_CONSOLE_DEFAULT, |Flag(on)| on)
     }
 
     pub async fn save_usb_console(&mut self, on: bool) {
-        if self.map.store_item(&mut self.buf, &Key::UsbConsole.raw(), &Flag(on)).await.is_err() {
-            defmt::error!("store: could not write the usb console setting");
-        }
+        self.save(Key::UsbConsole, &Flag(on)).await
     }
 
     pub async fn settings(&mut self) -> Settings {
-        match self.map.fetch_item::<Settings>(&mut self.buf, &Key::Settings.raw()).await {
-            Ok(Some(settings)) => settings,
-            _ => Settings::default(),
-        }
+        self.load(Key::Settings).await.unwrap_or_default()
     }
 
     /// `None` if it was never stored.
     pub async fn hotkeys(&mut self) -> Option<Hotkeys> {
-        self.map.fetch_item::<Hotkeys>(&mut self.buf, &Key::Hotkeys.raw()).await.ok().flatten()
+        self.load(Key::Hotkeys).await
     }
 
     pub async fn save_hotkeys(&mut self, hotkeys: &Hotkeys) {
-        if self.map.store_item(&mut self.buf, &Key::Hotkeys.raw(), hotkeys).await.is_err() {
-            defmt::error!("store: could not write the hotkeys");
-        }
+        self.save(Key::Hotkeys, hotkeys).await
     }
 
     pub async fn awake(&mut self) -> Option<Awake> {
-        self.map.fetch_item::<Awake>(&mut self.buf, &Key::Awake.raw()).await.ok().flatten()
+        self.load(Key::Awake).await
     }
 
     pub async fn save_awake(&mut self, awake: &Awake) {
-        if self.map.store_item(&mut self.buf, &Key::Awake.raw(), awake).await.is_err() {
-            defmt::error!("store: could not write the keep-awake setting");
-        }
+        self.save(Key::Awake, awake).await
     }
 
     pub async fn byte(&mut self, key: Key) -> Option<u8> {
-        self.map.fetch_item::<Byte>(&mut self.buf, &key.raw()).await.ok().flatten().map(|b| b.0)
+        self.load(key).await.map(|Byte(value)| value)
     }
 
     pub async fn save_byte(&mut self, key: Key, value: u8) {
-        if self.map.store_item(&mut self.buf, &key.raw(), &Byte(value)).await.is_err() {
-            defmt::error!("store: could not write setting {}", key.raw());
-        }
+        self.save(key, &Byte(value)).await
     }
 
     pub async fn radio(&mut self) -> Option<Radio> {
-        self.map.fetch_item::<Radio>(&mut self.buf, &Key::Radio.raw()).await.ok().flatten()
+        self.load(Key::Radio).await
     }
 
     pub async fn save_radio(&mut self, radio: &Radio) {
-        if self.map.store_item(&mut self.buf, &Key::Radio.raw(), radio).await.is_err() {
-            defmt::error!("store: could not write the radio settings");
-        }
+        self.save(Key::Radio, radio).await
     }
 }
